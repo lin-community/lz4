@@ -1,0 +1,575 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun AssertBytesEqual(t: ^testing.Test, actual: List[U8], expected: List[U8], label: String) {
+	if actual.Len() != expected.Len() {
+		t.Error("${label}: length mismatch (got ${actual.Len()}, want ${expected.Len()})")
+		return
+	}
+	var i: I64 = 0
+	for i < actual.Len() {
+		if actual[i] != expected[i] {
+			t.Error("${label}: byte mismatch at index ${i}")
+			return
+		}
+		i += 1
+	}
+}
+
+fun MakePseudoRandom(n: I64, seed: U32) -> List[U8] {
+	let out: List[U8] = []
+	var state: U32 = seed
+	var i: I64 = 0
+	for i < n {
+		// xorshift32
+		state = state ^ state << 13
+		state = state ^ state >> 17
+		state = state ^ state << 5
+		out.Push((state & 0xFF as U32) as U8)
+		i += 1
+	}
+	out
+}
+
+fun MakeRepeated(pattern: Slice[U8], totalLen: I64) -> List[U8] {
+	let out: List[U8] = []
+	let pLen = pattern.Len()
+	var i: I64 = 0
+	for i < totalLen {
+		out.Push(pattern[i % pLen])
+		i += 1
+	}
+	out
+}
+
+// --- xxHash32 Tests ---
+
+@Test
+fun TestXxHash32KnownVectors(t: ^testing.Test) {
+	t.Equal(XxHash32String("", 0 as U32), 0x02CC5D05 as U32)
+	t.Equal(XxHash32String("", 0x9E3779B1 as U32), 0x36B78AE7 as U32)
+	t.Equal(XxHash32String("a", 0 as U32), 0x550D7456 as U32)
+	t.Equal(XxHash32String("ab", 0 as U32), 0x4999FC53 as U32)
+	t.Equal(XxHash32String("abc", 0 as U32), 0x32D153FF as U32)
+	t.Equal(XxHash32String("abcd", 0 as U32), 0xA3643705 as U32)
+	t.Equal(XxHash32String("abcde", 0 as U32), 0x9738F19B as U32)
+	t.Equal(XxHash32String("abcdef", 0 as U32), 0x8B7CD587 as U32)
+	t.Equal(XxHash32String("abcdefg", 0 as U32), 0x9DD093B3 as U32)
+	t.Equal(XxHash32String("abcdefgh", 0 as U32), 0x0BB3C6BB as U32)
+	t.Equal(XxHash32String("abcdefghi", 0 as U32), 0xD03C13FD as U32)
+	t.Equal(XxHash32String("abcdefghij", 0 as U32), 0x8B988CFE as U32)
+	t.Equal(XxHash32String("abcdefghijklmnop", 0 as U32), 0x9D2D8B62 as U32)
+	t.Equal(XxHash32String("Nobody inspects the spammish repetition", 0 as U32), 0xE2293B2F as U32)
+
+	// Verify List[U8] and Slice[U8] entry points match
+	let sample = BytesFromString("Nobody inspects the spammish repetition")
+	t.Equal(XxHash32(sample, 0 as U32), 0xE2293B2F as U32)
+	t.Equal(XxHash32Slice(b"Nobody inspects the spammish repetition", 0 as U32), 0xE2293B2F as U32)
+
+	// Official LZ4 Frame header descriptor [FLG=0x64, BD=0x70] -> HC = 0xB9
+	let desc: List[U8] = [0x64 as U8, 0x70 as U8]
+	let hc = (XxHash32(desc, 0 as U32) >> 8 & 0xFF as U32) as U8
+	t.Equal(hc, 0xB9 as U8)
+}
+
+@Test
+fun TestXxHash32StreamingMatchesOneShot(t: ^testing.Test) {
+	let data = MakePseudoRandom(257, 0x12345678 as U32)
+	let expected0 = XxHash32(data, 0 as U32)
+	let expectedSeeded = XxHash32(data, 0x9E3779B1 as U32)
+
+	let chunkSizes: List[I64] = [1, 3, 7, 16, 31, 64, 257]
+	for cs in chunkSizes {
+		var h = XxHash32Hasher.New(0 as U32)
+		var pos: I64 = 0
+		for pos < data.Len() {
+			let end = if pos + cs < data.Len() { pos + cs } else { data.Len() }
+			let part: List[U8] = []
+			var i = pos
+			for i < end {
+				part.Push(data[i])
+				i += 1
+			}
+			h.Update(part)
+			pos = end
+		}
+		t.Equal(h.Digest(), expected0)
+
+		h.Reset(0x9E3779B1 as U32)
+		h.Update(data)
+		t.Equal(h.Digest(), expectedSeeded)
+	}
+
+	var hs = XxHash32Hasher.New(0 as U32)
+	hs.UpdateSlice(b"Nobody inspects ")
+	hs.UpdateSlice(b"the spammish ")
+	hs.UpdateSlice(b"repetition")
+	t.Equal(hs.Digest(), 0xE2293B2F as U32)
+}
+
+// --- LZ4 Block Format Tests ---
+
+@Test
+fun TestBlockEmptyAndTinyInputs(t: ^testing.Test) {
+	// Empty input
+	let empty: List[U8] = []
+	let cEmpty = CompressBlock(empty)
+	t.Equal(cEmpty.Len(), 0)
+	match DecompressBlock(cEmpty, 0) {
+		.Ok(dec) => t.Equal(dec.Len(), 0)
+		.Err(e) => t.Error(e.ToString())
+	}
+
+	// All tiny sizes 1..16 (including < 12 bytes and boundary around MIN_LENGTH = 13)
+	var size: I64 = 1
+	for size <= 16 {
+		let src = MakePseudoRandom(size, (0x100 + size) as U32)
+		let comp = CompressBlock(src)
+		t.Assert(comp.Len() <= CompressBlockBound(size))
+		if size <= 12 {
+			// Inputs <= 12 bytes must be encoded as pure literals: 1 token byte + size literal bytes
+			t.Equal(comp.Len(), size + 1)
+			t.Equal(comp[0], (size << 4) as U8)
+		}
+		match DecompressBlock(comp, size) {
+			.Ok(dec) => AssertBytesEqual(t, dec, src, "tiny size ${size}")
+			.Err(e) => t.Error("tiny size ${size}: ${e.ToString()}")
+		}
+		size += 1
+	}
+}
+
+@Test
+fun TestBlockOverlappingRleMatches(t: ^testing.Test) {
+	// Offset 1, 2, 3, 4 repetitive patterns
+	let patterns: List[Slice[U8]] = [b"A", b"AB", b"ABC", b"ABCD"]
+	var idx: I64 = 0
+	for idx < patterns.Len() {
+		let src = MakeRepeated(patterns[idx], 4096)
+		let comp = CompressBlock(src)
+		// Should achieve very strong compression
+		t.Assert(comp.Len() < 64)
+		match DecompressBlock(comp, src.Len()) {
+			.Ok(dec) => AssertBytesEqual(t, dec, src, "rle pattern ${idx}")
+			.Err(e) => t.Error(e.ToString())
+		}
+		idx += 1
+	}
+
+	// Hand-crafted overlapping match blocks (offset 1, 2, 3, 4)
+	// Offset 1: 1 literal 'X', match offset=1, matchLen=4+6=10, then 5 trailing literals "12345"
+	let rawOff1: List[U8] = [0x16 as U8, b'X', 0x01 as U8, 0x00 as U8, 0x50 as U8, b'1', b'2', b'3', b'4', b'5']
+	match DecompressBlock(rawOff1, 32) {
+		.Ok(dec) => t.Equal(BytesToString(dec), "XXXXXXXXXXX12345")
+		.Err(e) => t.Error(e.ToString())
+	}
+
+	// Offset 2: 2 literals "ab", match offset=2, matchLen=4+3=7, then 1 literal '!'
+	let rawOff2: List[U8] = [0x23 as U8, b'a', b'b', 0x02 as U8, 0x00 as U8, 0x10 as U8, b'!']
+	match DecompressBlock(rawOff2, 32) {
+		.Ok(dec) => t.Equal(BytesToString(dec), "ababababa!")
+		.Err(e) => t.Error(e.ToString())
+	}
+
+	// Offset 3: 3 literals "abc", match offset=3, matchLen=4+5=9
+	let rawOff3: List[U8] = [0x35 as U8, b'a', b'b', b'c', 0x03 as U8, 0x00 as U8, 0x10 as U8, b'!']
+	match DecompressBlock(rawOff3, 32) {
+		.Ok(dec) => t.Equal(BytesToString(dec), "abcabcabcabc!")
+		.Err(e) => t.Error(e.ToString())
+	}
+
+	// Offset 4: 4 literals "abcd", match offset=4, matchLen=4+4=8
+	let rawOff4: List[U8] = [0x44 as U8, b'a', b'b', b'c', b'd', 0x04 as U8, 0x00 as U8, 0x10 as U8, b'!']
+	match DecompressBlock(rawOff4, 32) {
+		.Ok(dec) => t.Equal(BytesToString(dec), "abcdabcdabcd!")
+		.Err(e) => t.Error(e.ToString())
+	}
+}
+
+@Test
+fun TestBlockIncompressibleAndLongRuns(t: ^testing.Test) {
+	// Incompressible pseudo-random data (> 255 + 15 bytes to test multi-byte literal length encoding)
+	let randData = MakePseudoRandom(4000, 0xDEADBEEF as U32)
+	let comp = CompressBlock(randData)
+	t.Assert(comp.Len() <= CompressBlockBound(randData.Len()))
+	match DecompressBlock(comp, randData.Len()) {
+		.Ok(dec) => AssertBytesEqual(t, dec, randData, "block incompressible")
+		.Err(e) => t.Error(e.ToString())
+	}
+
+	// Very long match run (> 600 bytes to exercise multiple 0xFF match length extension bytes)
+	let longRep = MakeRepeated(b"Z", 10000)
+	let compRep = CompressBlock(longRep)
+	t.Assert(compRep.Len() < 100)
+	match DecompressBlock(compRep, longRep.Len()) {
+		.Ok(dec) => AssertBytesEqual(t, dec, longRep, "block long match")
+		.Err(e) => t.Error(e.ToString())
+	}
+
+	// Slice convenience helpers
+	let compSlice = CompressBlockSlice(b"hello hello hello hello hello world!")
+	match DecompressBlockSlice(BytesToString(compSlice).Bytes(), 64) {
+		.Ok(dec) => t.Equal(BytesToString(dec), "hello hello hello hello hello world!")
+		.Err(e) => t.Error(e.ToString())
+	}
+}
+
+@Test
+fun TestBlockDecompressErrors(t: ^testing.Test) {
+	// Negative maxOutputSize
+	match DecompressBlock([], -1) {
+		.Ok(_) => t.Error("expected InvalidArgument")
+		.Err(e) => t.Assert(e.kind == .InvalidArgument)
+	}
+
+	// Output too large
+	let src = BytesFromString("hello world hello world hello world")
+	let comp = CompressBlock(src)
+	match DecompressBlock(comp, 5) {
+		.Ok(_) => t.Error("expected OutputTooLarge")
+		.Err(e) => t.Assert(e.kind == .OutputTooLarge)
+	}
+
+	// Truncated literal length extension
+	match DecompressBlock([0xF0 as U8], 1024) {
+		.Ok(_) => t.Error("expected UnexpectedEof on literal length")
+		.Err(e) => t.Assert(e.kind == .UnexpectedEof)
+	}
+
+	// Truncated literals
+	match DecompressBlock([0x50 as U8, b'a', b'b'], 1024) {
+		.Ok(_) => t.Error("expected UnexpectedEof on literals")
+		.Err(e) => t.Assert(e.kind == .UnexpectedEof)
+	}
+
+	// Non-zero match nibble at end of block (missing offset)
+	match DecompressBlock([0x11 as U8, b'a'], 1024) {
+		.Ok(_) => t.Error("expected MalformedBlock on non-zero match nibble at end")
+		.Err(e) => t.Assert(e.kind == .MalformedBlock)
+	}
+
+	// Truncated 1-byte offset
+	match DecompressBlock([0x10 as U8, b'a', 0x01 as U8], 1024) {
+		.Ok(_) => t.Error("expected UnexpectedEof on 1-byte offset")
+		.Err(e) => t.Assert(e.kind == .UnexpectedEof)
+	}
+
+	// Zero offset
+	match DecompressBlock([0x10 as U8, b'a', 0x00 as U8, 0x00 as U8], 1024) {
+		.Ok(_) => t.Error("expected InvalidOffset on zero offset")
+		.Err(e) => t.Assert(e.kind == .InvalidOffset)
+	}
+
+	// Out-of-bounds offset
+	match DecompressBlock([0x10 as U8, b'a', 0x02 as U8, 0x00 as U8], 1024) {
+		.Ok(_) => t.Error("expected InvalidOffset on OOB offset")
+		.Err(e) => t.Assert(e.kind == .InvalidOffset)
+	}
+
+	// Truncated match length extension
+	match DecompressBlock([0x1F as U8, b'a', 0x01 as U8, 0x00 as U8], 1024) {
+		.Ok(_) => t.Error("expected UnexpectedEof on match length")
+		.Err(e) => t.Assert(e.kind == .UnexpectedEof)
+	}
+}
+
+// --- LZ4 Frame Format Tests ---
+
+@Test
+fun TestFrameStandardVectors(t: ^testing.Test) {
+	// Official empty LZ4 frame (FLG=0x64, BD=0x70, HC=0xB9, EndMark=0, ContentChecksum=0x02CC5D05)
+	let expectedEmptyFrame: List[U8] = [0x04 as U8, 0x22 as U8, 0x4D as U8, 0x18 as U8, 0x64 as U8, 0x70 as U8, 0xB9 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8, 0x05 as U8, 0x5D as U8, 0xCC as U8, 0x02 as U8]
+	let compEmpty = Compress([])
+	AssertBytesEqual(t, compEmpty, expectedEmptyFrame, "empty frame wire format")
+
+	match Decompress(expectedEmptyFrame) {
+		.Ok(dec) => t.Equal(dec.Len(), 0)
+		.Err(e) => t.Error(e.ToString())
+	}
+
+	// Standard frame for "Hello, LZ4!" (11 bytes -> stored as uncompressed block with 0x8000000B)
+	let hello = BytesFromString("Hello, LZ4!")
+	let compHello = Compress(hello)
+	// Verify magic
+	t.Equal(ReadU32LE(compHello, 0), 0x184D2204 as U32)
+	// Verify uncompressed block flag is set (length 11 | 0x80000000)
+	t.Equal(ReadU32LE(compHello, 7), 0x8000000B as U32)
+	// Verify EndMark
+	t.Equal(ReadU32LE(compHello, 7 + 4 + 11), 0 as U32)
+	// Verify Content Checksum matches xxHash32("Hello, LZ4!", 0)
+	t.Equal(ReadU32LE(compHello, 7 + 4 + 11 + 4), XxHash32(hello, 0 as U32))
+
+	match Decompress(compHello) {
+		.Ok(dec) => t.Equal(BytesToString(dec), "Hello, LZ4!")
+		.Err(e) => t.Error(e.ToString())
+	}
+}
+
+@Test
+fun TestFrameOptionsAndMultiBlockChunking(t: ^testing.Test) {
+	// Build a 196 KB buffer mixing compressible and incompressible segments
+	// so with Size64KB it spans 4 blocks (some compressed, some uncompressed).
+	let payload: List[U8] = []
+	let rep1 = MakeRepeated(b"LZ4_FRAME_TEST_PATTERN_", 70000)
+	let rnd1 = MakePseudoRandom(66000, 0xCAFEBABE as U32)
+	let rep2 = MakeRepeated(b"ABCD", 64000)
+	for b in rep1 {
+		payload.Push(b)
+	}
+	for b in rnd1 {
+		payload.Push(b)
+	}
+	for b in rep2 {
+		payload.Push(b)
+	}
+
+	// Test with Size64KB + blockChecksum + contentSize + contentChecksum
+	let opts1 = FrameOptions{
+		blockMaxSize: .Size64KB
+		blockChecksum: true
+		contentChecksum: true
+		contentSize: true
+	}
+	let frame1 = CompressWithOptions(payload, opts1)
+	t.Assert(frame1.Len() < payload.Len())
+	match Decompress(frame1) {
+		.Ok(dec) => AssertBytesEqual(t, dec, payload, "multiblock full options")
+		.Err(e) => t.Error(e.ToString())
+	}
+
+	// Test with Size256KB, no contentChecksum, no blockChecksum, no contentSize
+	let opts2 = FrameOptions{
+		blockMaxSize: .Size256KB
+		blockChecksum: false
+		contentChecksum: false
+		contentSize: false
+	}
+	let frame2 = CompressWithOptions(payload, opts2)
+	match Decompress(frame2) {
+		.Ok(dec) => AssertBytesEqual(t, dec, payload, "multiblock minimal options")
+		.Err(e) => t.Error(e.ToString())
+	}
+
+	// Test Size1MB and Size4MB options
+	let small = MakeRepeated(b"lin-lz4-", 2048)
+	let opts1M = FrameOptions{
+		blockMaxSize: .Size1MB
+		blockChecksum: true
+		contentChecksum: true
+		contentSize: true
+	}
+	match Decompress(CompressWithOptions(small, opts1M)) {
+		.Ok(dec) => AssertBytesEqual(t, dec, small, "Size1MB")
+		.Err(e) => t.Error(e.ToString())
+	}
+
+	let compSlice = CompressSlice(b"slice roundtrip slice roundtrip slice roundtrip")
+	match DecompressSlice(BytesToString(compSlice).Bytes()) {
+		.Ok(dec) => t.Equal(BytesToString(dec), "slice roundtrip slice roundtrip slice roundtrip")
+		.Err(e) => t.Error(e.ToString())
+	}
+}
+
+@Test
+fun TestFrameConcatenatedSkippableAndLinkedBlocks(t: ^testing.Test) {
+	// Concatenated frame + skippable frame + second frame
+	let f1 = Compress(BytesFromString("First frame payload! "))
+	let f2 = Compress(BytesFromString("Second frame payload!"))
+	let combined: List[U8] = []
+	for b in f1 {
+		combined.Push(b)
+	}
+	// Skippable frame: magic 0x184D2A53, size 4, payload "SKIP"
+	WriteU32LE(combined, 0x184D2A53 as U32)
+	WriteU32LE(combined, 4 as U32)
+	combined.Push(b'S')
+	combined.Push(b'K')
+	combined.Push(b'I')
+	combined.Push(b'P')
+	for b in f2 {
+		combined.Push(b)
+	}
+
+	match Decompress(combined) {
+		.Ok(dec) => t.Equal(BytesToString(dec), "First frame payload! Second frame payload!")
+		.Err(e) => t.Error(e.ToString())
+	}
+
+	// Linked (dependent) blocks frame (B.Indep = 0):
+	// Block 1 (uncompressed): "HelloWorld" (10 bytes)
+	// Block 2 (compressed): 0 literals, match offset=10 (referencing Block 1!), matchLen=10 (nibble=6), then 1 literal '!'
+	let linked: List[U8] = []
+	WriteU32LE(linked, 0x184D2204 as U32)
+	// FLG = 0x40 (version=01, B.Indep=0, no checksums), BD = 0x40 (64KB)
+	let descStart = linked.Len()
+	linked.Push(0x40 as U8)
+	linked.Push(0x40 as U8)
+	let hc = (XxHash32Range(linked, descStart, linked.Len(), 0 as U32) >> 8 & 0xFF as U32) as U8
+	linked.Push(hc)
+	// Block 1: uncompressed "HelloWorld"
+	WriteU32LE(linked, 10 as U32 | 0x80000000 as U32)
+	for b in BytesFromString("HelloWorld") {
+		linked.Push(b)
+	}
+	// Block 2: compressed referencing Block 1
+	let blk2: List[U8] = [0x06 as U8, 0x0A as U8, 0x00 as U8, 0x10 as U8, b'!']
+	WriteU32LE(linked, blk2.Len() as U32)
+	for b in blk2 {
+		linked.Push(b)
+	}
+	// EndMark
+	WriteU32LE(linked, 0 as U32)
+
+	match Decompress(linked) {
+		.Ok(dec) => t.Equal(BytesToString(dec), "HelloWorldHelloWorld!")
+		.Err(e) => t.Error(e.ToString())
+	}
+}
+
+@Test
+fun TestFrameCorruptionAndTruncationErrors(t: ^testing.Test) {
+	// Empty / too short
+	match Decompress([]) {
+		.Ok(_) => t.Error("expected UnexpectedEof")
+		.Err(e) => t.Assert(e.kind == .UnexpectedEof)
+	}
+
+	// Invalid magic
+	match Decompress([0x01 as U8, 0x02 as U8, 0x03 as U8, 0x04 as U8, 0x64 as U8, 0x70 as U8, 0xB9 as U8]) {
+		.Ok(_) => t.Error("expected InvalidMagic")
+		.Err(e) => t.Assert(e.kind == .InvalidMagic)
+	}
+
+	// Build a valid frame with all checksums + content size
+	let src = MakeRepeated(b"corrupt-me-please-", 512)
+	let opts = FrameOptions{
+		blockMaxSize: .Size64KB
+		blockChecksum: true
+		contentChecksum: true
+		contentSize: true
+	}
+	let valid = CompressWithOptions(src, opts)
+
+	// 1. Corrupt header checksum (index 4+2+8 = 14)
+	let badHc = BytesFromSlice(BytesToString(valid).Bytes())
+	badHc.Set(14, badHc[14] ^ 0xFF as U8)
+	match Decompress(badHc) {
+		.Ok(_) => t.Error("expected ChecksumMismatch on bad HC")
+		.Err(e) => t.Assert(e.kind == .ChecksumMismatch)
+	}
+
+	// 2. Corrupt content checksum (last byte)
+	let badContentSum = BytesFromSlice(BytesToString(valid).Bytes())
+	let lastIdx = badContentSum.Len() - 1
+	badContentSum.Set(lastIdx, badContentSum[lastIdx] ^ 0x01 as U8)
+	match Decompress(badContentSum) {
+		.Ok(_) => t.Error("expected ChecksumMismatch on bad content checksum")
+		.Err(e) => t.Assert(e.kind == .ChecksumMismatch)
+	}
+
+	// 3. Corrupt block checksum (just before EndMark + ContentChecksum, i.e. len - 9)
+	let badBlockSum = BytesFromSlice(BytesToString(valid).Bytes())
+	let blkSumIdx = badBlockSum.Len() - 9
+	badBlockSum.Set(blkSumIdx, badBlockSum[blkSumIdx] ^ 0x01 as U8)
+	match Decompress(badBlockSum) {
+		.Ok(_) => t.Error("expected ChecksumMismatch on bad block checksum")
+		.Err(e) => t.Assert(e.kind == .ChecksumMismatch)
+	}
+
+	// 4. Unsupported version bits (FLG = 0x80)
+	let badVer: List[U8] = [0x04 as U8, 0x22 as U8, 0x4D as U8, 0x18 as U8, 0x80 as U8, 0x40 as U8, 0x00 as U8]
+	match Decompress(badVer) {
+		.Ok(_) => t.Error("expected UnsupportedVersion")
+		.Err(e) => t.Assert(e.kind == .UnsupportedVersion)
+	}
+
+	// 5. Reserved bit in FLG (0x02)
+	let badFlg: List[U8] = [0x04 as U8, 0x22 as U8, 0x4D as U8, 0x18 as U8, 0x62 as U8, 0x40 as U8, 0x00 as U8]
+	match Decompress(badFlg) {
+		.Ok(_) => t.Error("expected MalformedHeader on FLG reserved bit")
+		.Err(e) => t.Assert(e.kind == .MalformedHeader)
+	}
+
+	// 6. Invalid BD block max size id (0x30 -> id=3)
+	let badBd: List[U8] = [0x04 as U8, 0x22 as U8, 0x4D as U8, 0x18 as U8, 0x60 as U8, 0x30 as U8, 0x00 as U8]
+	match Decompress(badBd) {
+		.Ok(_) => t.Error("expected MalformedHeader on BD block size id")
+		.Err(e) => t.Assert(e.kind == .MalformedHeader)
+	}
+
+	// 7. Preset dictionary flag (FLG = 0x61) with valid HC -> UnsupportedFeature
+	let dictFrame: List[U8] = [0x04 as U8, 0x22 as U8, 0x4D as U8, 0x18 as U8, 0x61 as U8, 0x40 as U8, 0x01 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8]
+	let dictHc = (XxHash32Range(dictFrame, 4, 10, 0 as U32) >> 8 & 0xFF as U32) as U8
+	dictFrame.Push(dictHc)
+	match Decompress(dictFrame) {
+		.Ok(_) => t.Error("expected UnsupportedFeature on DictID")
+		.Err(e) => t.Assert(e.kind == .UnsupportedFeature)
+	}
+
+	// 8. Mismatched ContentSize (claim 999 bytes for empty content)
+	let badSize: List[U8] = [0x04 as U8, 0x22 as U8, 0x4D as U8, 0x18 as U8, 0x68 as U8, 0x40 as U8]
+	WriteU64LE(badSize, 999 as U64)
+	let sizeHc = (XxHash32Range(badSize, 4, badSize.Len(), 0 as U32) >> 8 & 0xFF as U32) as U8
+	badSize.Push(sizeHc)
+	WriteU32LE(badSize, 0 as U32)
+	match Decompress(badSize) {
+		.Ok(_) => t.Error("expected ContentSizeMismatch")
+		.Err(e) => t.Assert(e.kind == .ContentSizeMismatch)
+	}
+
+	// 9. DecompressWithLimit exceeded
+	match DecompressWithLimit(valid, 100) {
+		.Ok(_) => t.Error("expected OutputTooLarge")
+		.Err(e) => t.Assert(e.kind == .OutputTooLarge)
+	}
+
+	// 10. Block size exceeding frame blockMaxSize (64KB = 65536, claim 65537)
+	let tooBigBlk: List[U8] = [0x04 as U8, 0x22 as U8, 0x4D as U8, 0x18 as U8, 0x60 as U8, 0x40 as U8]
+	let tooBigHc = (XxHash32Range(tooBigBlk, 4, 6, 0 as U32) >> 8 & 0xFF as U32) as U8
+	tooBigBlk.Push(tooBigHc)
+	WriteU32LE(tooBigBlk, 65537 as U32)
+	match Decompress(tooBigBlk) {
+		.Ok(_) => t.Error("expected MalformedBlock on oversized block")
+		.Err(e) => t.Assert(e.kind == .MalformedBlock)
+	}
+
+	// 11. Truncating the valid frame at every prefix 0..valid.Len()-1 must fail
+	var cut: I64 = 0
+	for cut < valid.Len() {
+		let prefix: List[U8] = []
+		var i: I64 = 0
+		for i < cut {
+			prefix.Push(valid[i])
+			i += 1
+		}
+		match Decompress(prefix) {
+			.Ok(_) => t.Error("truncated frame at length ${cut} unexpectedly succeeded")
+			.Err(_) => {}
+		}
+		cut += 1
+	}
+}
+
+@Test
+fun TestFrameCompressedBlockHeaderAndErrorFormatting(t: ^testing.Test) {
+	// 64 repeated 'a's must produce a compressed block (high bit 0)
+	let src = MakeRepeated(b"a", 64)
+	let frame = Compress(src)
+	t.Equal(ReadU32LE(frame, 0), 0x184D2204 as U32)
+	let blkHdr = ReadU32LE(frame, 7)
+	t.Equal(blkHdr & 0x80000000 as U32, 0 as U32)
+	t.Assert(blkHdr as I64 < 64)
+	match Decompress(frame) {
+		.Ok(dec) => AssertBytesEqual(t, dec, src, "compressed frame block")
+		.Err(e) => t.Error(e.ToString())
+	}
+
+	// Error formatting & BlockMaxSize helpers
+	t.Equal(BlockMaxSize.Size64KB.Bytes(), 65536)
+	t.Equal(BlockMaxSize.Size256KB.Bytes(), 262144)
+	t.Equal(BlockMaxSize.Size1MB.Bytes(), 1048576)
+	t.Equal(BlockMaxSize.Size4MB.Bytes(), 4194304)
+	t.Equal(Lz4Error.New(.InvalidMagic, "").ToString(), "invalid magic")
+	t.Equal(Lz4Error.New(.ChecksumMismatch, "bad crc").ToString(), "bad crc")
+}

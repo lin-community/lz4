@@ -1,0 +1,355 @@
+//! Pure-Lin LZ4 Frame format (v1.6.x) encoder and decoder.
+//!
+//! Supports standard LZ4 frames (`0x184D2204`), skippable frames (`0x184D2A50..0x184D2A5F`),
+//! concatenated frames, independent and linked blocks, uncompressed block fallback,
+//! block checksums, optional content size, header checksum, and content checksum (xxHash32).
+
+const LZ4_FRAME_MAGIC: U32 = 0x184D2204 as U32
+const LZ4_SKIPPABLE_MAGIC_MASK: U32 = 0xFFFFFFF0 as U32
+const LZ4_SKIPPABLE_MAGIC_BASE: U32 = 0x184D2A50 as U32
+const LZ4_BLOCK_UNCOMPRESSED_FLAG: U32 = 0x80000000 as U32
+const LZ4_BLOCK_SIZE_MASK: U32 = 0x7FFFFFFF as U32
+const LZ4_DEFAULT_MAX_OUTPUT: I64 = 9223372036854775807
+
+/// Maximum uncompressed size of each block inside an LZ4 frame.
+pub enum BlockMaxSize {
+	Size64KB
+	Size256KB
+	Size1MB
+	Size4MB
+}
+
+def BlockMaxSize {
+	/// Returns the block size limit in bytes.
+	pub fun Bytes(self) -> I64 {
+		match self {
+			.Size64KB => 65536
+			.Size256KB => 262144
+			.Size1MB => 1048576
+			.Size4MB => 4194304
+		}
+	}
+
+	/// Returns the 3-bit BD field identifier (`4..=7`).
+
+	fun BdCode(self) -> U8 {
+		match self {
+			.Size64KB => 0x40 as U8
+			.Size256KB => 0x50 as U8
+			.Size1MB => 0x60 as U8
+			.Size4MB => 0x70 as U8
+		}
+	}
+}
+
+/// Configuration options for encoding an LZ4 frame.
+pub struct FrameOptions {
+	/// Maximum uncompressed size per data block (default: `Size4MB`).
+	pub blockMaxSize: BlockMaxSize
+	/// Whether to append a 4-byte xxHash32 checksum after each data block (default: `false`).
+	pub blockChecksum: Bool
+	/// Whether to append a 4-byte xxHash32 content checksum after EndMark (default: `true`).
+	pub contentChecksum: Bool
+	/// Whether to embed the 8-byte original uncompressed content size in the frame header (default: `false`).
+	pub contentSize: Bool
+}
+
+def FrameOptions {
+	/// Returns standard LZ4 frame defaults: 4 MB independent blocks with content checksum enabled.
+	pub fun Default() -> FrameOptions {
+		FrameOptions{
+			blockMaxSize: .Size4MB
+			blockChecksum: false
+			contentChecksum: true
+			contentSize: false
+		}
+	}
+}
+
+/// Compresses `src` into a standard LZ4 frame using `opts`.
+pub fun CompressWithOptions(src: List[U8], opts: FrameOptions) -> List[U8] {
+	let out: List[U8] = []
+
+	// 1. Magic Number (4 bytes, little-endian)
+	WriteU32LE(out, LZ4_FRAME_MAGIC)
+
+	// 2. Frame Descriptor (FLG, BD, optional ContentSize, HC)
+	let descStart = out.Len()
+	// Version = 01 (0x40), B.Indep = 1 (0x20)
+	var flg: U8 = 0x60 as U8
+	if opts.blockChecksum {
+		flg = flg | 0x10 as U8
+	}
+	if opts.contentSize {
+		flg = flg | 0x08 as U8
+	}
+	if opts.contentChecksum {
+		flg = flg | 0x04 as U8
+	}
+	out.Push(flg)
+	out.Push(opts.blockMaxSize.BdCode())
+
+	if opts.contentSize {
+		WriteU64LE(out, src.Len() as U64)
+	}
+
+	let descEnd = out.Len()
+	let hc = (XxHash32Range(out, descStart, descEnd, 0 as U32) >> 8 & 0xFF as U32) as U8
+	out.Push(hc)
+
+	// 3. Data Blocks
+	let maxBlock = opts.blockMaxSize.Bytes()
+	let totalLen = src.Len()
+	var pos: I64 = 0
+	for pos < totalLen {
+		let rem = totalLen - pos
+		let chunkLen = if rem < maxBlock { rem } else { maxBlock }
+		let compressed = CompressBlockRange(src, pos, pos + chunkLen)
+
+		if compressed.Len() < chunkLen {
+			WriteU32LE(out, compressed.Len() as U32)
+			let blockStart = out.Len()
+			var i: I64 = 0
+			for i < compressed.Len() {
+				out.Push(compressed[i])
+				i += 1
+			}
+			if opts.blockChecksum {
+				WriteU32LE(out, XxHash32Range(out, blockStart, out.Len(), 0 as U32))
+			}
+		} else {
+			// Store uncompressed when compression does not shrink the block.
+			WriteU32LE(out, chunkLen as U32 | LZ4_BLOCK_UNCOMPRESSED_FLAG)
+			let blockStart = out.Len()
+			var i: I64 = 0
+			for i < chunkLen {
+				out.Push(src[pos + i])
+				i += 1
+			}
+			if opts.blockChecksum {
+				WriteU32LE(out, XxHash32Range(out, blockStart, out.Len(), 0 as U32))
+			}
+		}
+
+		pos += chunkLen
+	}
+
+	// 4. EndMark (4 zero bytes)
+	WriteU32LE(out, 0 as U32)
+
+	// 5. Optional Content Checksum (4 bytes LE xxHash32 of uncompressed content)
+	if opts.contentChecksum {
+		WriteU32LE(out, XxHash32Range(src, 0, totalLen, 0 as U32))
+	}
+
+	out
+}
+
+/// Compresses `src` into a standard LZ4 frame with default options (4 MB blocks, content checksum enabled).
+pub fun Compress(src: List[U8]) -> List[U8] {
+	CompressWithOptions(src, FrameOptions.Default())
+}
+
+/// Compresses a read-only byte slice `src` into a standard LZ4 frame with default options.
+pub fun CompressSlice(src: Slice[U8]) -> List[U8] {
+	Compress(BytesFromSlice(src))
+}
+
+fun BlockMaxSizeFromBd(bd: U8) -> I64 ! Lz4Error {
+	if bd & 0x8F as U8 != 0 as U8 {
+		return .Err(Lz4Error.New(.MalformedHeader, "lz4: non-zero reserved bits in BD byte"))
+	}
+	let id = (bd >> 4 & 0x07 as U8) as I64
+	if id == 4 { return .Ok(65536) }
+	if id == 5 { return .Ok(262144) }
+	if id == 6 { return .Ok(1048576) }
+	if id == 7 { return .Ok(4194304) }
+	.Err(Lz4Error.New(.MalformedHeader, "lz4: invalid block max size identifier in BD byte"))
+}
+
+/// Decompresses one or more concatenated standard LZ4 frames (and skippable frames)
+/// from `src`, enforcing a maximum total output size of `maxOutputSize` bytes.
+pub fun DecompressWithLimit(src: List[U8], maxOutputSize: I64) -> List[U8] ! Lz4Error {
+	if maxOutputSize < 0 {
+		return .Err(Lz4Error.New(.InvalidArgument, "lz4: negative maxOutputSize"))
+	}
+	let srcLen = src.Len()
+	if srcLen < 4 {
+		return .Err(Lz4Error.New(.UnexpectedEof, "lz4: input shorter than 4-byte frame magic"))
+	}
+
+	let out: List[U8] = []
+	var pos: I64 = 0
+
+	for pos < srcLen {
+		if srcLen - pos < 4 {
+			return .Err(Lz4Error.New(.UnexpectedEof, "lz4: truncated frame magic"))
+		}
+		let magic = ReadU32LE(src, pos)
+		pos += 4
+
+		// Skippable frame: 0x184D2A50..=0x184D2A5F
+		if magic & LZ4_SKIPPABLE_MAGIC_MASK == LZ4_SKIPPABLE_MAGIC_BASE {
+			if srcLen - pos < 4 {
+				return .Err(Lz4Error.New(.UnexpectedEof, "lz4: truncated skippable frame size"))
+			}
+			let skipSize = ReadU32LE(src, pos) as I64
+			pos += 4
+			if skipSize > srcLen - pos {
+				return .Err(Lz4Error.New(.UnexpectedEof, "lz4: truncated skippable frame payload"))
+			}
+			pos += skipSize
+			continue
+		}
+
+		if magic != LZ4_FRAME_MAGIC {
+			return .Err(Lz4Error.New(.InvalidMagic, "lz4: invalid frame magic number"))
+		}
+
+		// Descriptor needs at least FLG + BD + HC (3 bytes)
+		if srcLen - pos < 3 {
+			return .Err(Lz4Error.New(.UnexpectedEof, "lz4: truncated frame descriptor"))
+		}
+
+		let descStart = pos
+		let flg = src[pos]
+		let bd = src[pos + 1]
+		pos += 2
+
+		let version = (flg >> 6 & 0x03 as U8) as I64
+		if version != 1 {
+			return .Err(Lz4Error.New(.UnsupportedVersion, "lz4: unsupported frame version"))
+		}
+		if flg & 0x02 as U8 != 0 as U8 {
+			return .Err(Lz4Error.New(.MalformedHeader, "lz4: non-zero reserved bit in FLG byte"))
+		}
+
+		let blockIndep = flg & 0x20 as U8 != 0 as U8
+		let blockChecksum = flg & 0x10 as U8 != 0 as U8
+		let hasContentSize = flg & 0x08 as U8 != 0 as U8
+		let contentChecksum = flg & 0x04 as U8 != 0 as U8
+		let hasDictId = flg & 0x01 as U8 != 0 as U8
+
+		let blockMaxSize = try BlockMaxSizeFromBd(bd)
+
+		var expectedContentSize: U64 = 0 as U64
+		if hasContentSize {
+			if srcLen - pos < 8 {
+				return .Err(Lz4Error.New(.UnexpectedEof, "lz4: truncated content size field"))
+			}
+			expectedContentSize = ReadU64LE(src, pos)
+			pos += 8
+		}
+
+		if hasDictId {
+			if srcLen - pos < 4 {
+				return .Err(Lz4Error.New(.UnexpectedEof, "lz4: truncated dictionary ID field"))
+			}
+			pos += 4
+		}
+
+		let descEnd = pos
+		if pos >= srcLen {
+			return .Err(Lz4Error.New(.UnexpectedEof, "lz4: missing header checksum"))
+		}
+		let expectedHc = src[pos]
+		pos += 1
+
+		let actualHc = (XxHash32Range(src, descStart, descEnd, 0 as U32) >> 8 & 0xFF as U32) as U8
+		if actualHc != expectedHc {
+			return .Err(Lz4Error.New(.ChecksumMismatch, "lz4: frame header checksum mismatch"))
+		}
+
+		if hasDictId {
+			return .Err(Lz4Error.New(.UnsupportedFeature, "lz4: preset dictionaries are not supported"))
+		}
+
+		let frameOutStart = out.Len()
+
+		// Decode data blocks until EndMark (0x00000000)
+		for true {
+			if srcLen - pos < 4 {
+				return .Err(Lz4Error.New(.UnexpectedEof, "lz4: truncated block size"))
+			}
+			let blockHeader = ReadU32LE(src, pos)
+			pos += 4
+
+			if blockHeader == 0 as U32 { break }
+
+			let isUncompressed = blockHeader & LZ4_BLOCK_UNCOMPRESSED_FLAG != 0 as U32
+			let blockSize = (blockHeader & LZ4_BLOCK_SIZE_MASK) as I64
+			if blockSize > blockMaxSize {
+				return .Err(Lz4Error.New(.MalformedBlock, "lz4: block size exceeds frame block max size"))
+			}
+			if blockSize > srcLen - pos {
+				return .Err(Lz4Error.New(.UnexpectedEof, "lz4: truncated block payload"))
+			}
+
+			let blockStart = pos
+			let blockEnd = pos + blockSize
+			pos = blockEnd
+
+			if blockChecksum {
+				if srcLen - pos < 4 {
+					return .Err(Lz4Error.New(.UnexpectedEof, "lz4: truncated block checksum"))
+				}
+				let expectedBlkSum = ReadU32LE(src, pos)
+				pos += 4
+				let actualBlkSum = XxHash32Range(src, blockStart, blockEnd, 0 as U32)
+				if actualBlkSum != expectedBlkSum {
+					return .Err(Lz4Error.New(.ChecksumMismatch, "lz4: block checksum mismatch"))
+				}
+			}
+
+			let remainingBudget = maxOutputSize - out.Len()
+			if isUncompressed {
+				if blockSize > remainingBudget {
+					return .Err(Lz4Error.New(.OutputTooLarge, "lz4: decompressed output exceeds maxOutputSize"))
+				}
+				var i = blockStart
+				for i < blockEnd {
+					out.Push(src[i])
+					i += 1
+				}
+			} else {
+				let blockOutStart = out.Len()
+				let blockLimit = if blockMaxSize < remainingBudget { blockMaxSize } else { remainingBudget }
+				let historyFloor = if blockIndep { blockOutStart } else { frameOutStart }
+				try DecompressBlockInto(src, blockStart, blockEnd, out, blockOutStart, historyFloor, blockLimit)
+			}
+		}
+
+		// Verify content size if present
+		if hasContentSize {
+			let actualSize = (out.Len() - frameOutStart) as U64
+			if actualSize != expectedContentSize {
+				return .Err(Lz4Error.New(.ContentSizeMismatch, "lz4: decompressed content size mismatch"))
+			}
+		}
+
+		// Verify content checksum if present
+		if contentChecksum {
+			if srcLen - pos < 4 {
+				return .Err(Lz4Error.New(.UnexpectedEof, "lz4: truncated content checksum"))
+			}
+			let expectedSum = ReadU32LE(src, pos)
+			pos += 4
+			let actualSum = XxHash32Range(out, frameOutStart, out.Len(), 0 as U32)
+			if actualSum != expectedSum {
+				return .Err(Lz4Error.New(.ChecksumMismatch, "lz4: content checksum mismatch"))
+			}
+		}
+	}
+
+	.Ok(out)
+}
+
+/// Decompresses one or more concatenated standard LZ4 frames from `src`.
+pub fun Decompress(src: List[U8]) -> List[U8] ! Lz4Error {
+	DecompressWithLimit(src, LZ4_DEFAULT_MAX_OUTPUT)
+}
+
+/// Decompresses one or more concatenated standard LZ4 frames from a read-only byte slice `src`.
+pub fun DecompressSlice(src: Slice[U8]) -> List[U8] ! Lz4Error {
+	Decompress(BytesFromSlice(src))
+}

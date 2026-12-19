@@ -1,0 +1,269 @@
+//! Pure-Lin implementation of xxHash32 (used by LZ4 Frame header and content checksums).
+
+const XXH_PRIME32_1: U32 = 2654435761 as U32
+const XXH_PRIME32_2: U32 = 2246822519 as U32
+const XXH_PRIME32_3: U32 = 3266489917 as U32
+const XXH_PRIME32_4: U32 = 668265263 as U32
+const XXH_PRIME32_5: U32 = 374761393 as U32
+
+fun XxhRotl32(x: U32, r: U32) -> U32 {
+	x << r | x >> 32 as U32 - r
+}
+
+fun XxhRound(acc: U32, lane: U32) -> U32 {
+	XxhRotl32(acc + lane * XXH_PRIME32_2, 13 as U32) * XXH_PRIME32_1
+}
+
+fun XxhAvalanche(h: U32) -> U32 {
+	var h32 = h ^ h >> 15
+	h32 = h32 * XXH_PRIME32_2
+	h32 = h32 ^ h32 >> 13
+	h32 = h32 * XXH_PRIME32_3
+	h32 = h32 ^ h32 >> 16
+	h32
+}
+
+fun XxHash32Range(data: List[U8], start: I64, end: I64, seed: U32) -> U32 {
+	let length = end - start
+	var p = start
+	var h32: U32 = 0 as U32
+
+	if length >= 16 {
+		var v1 = seed + XXH_PRIME32_1 + XXH_PRIME32_2
+		var v2 = seed + XXH_PRIME32_2
+		var v3 = seed
+		var v4 = seed - XXH_PRIME32_1
+		let limit = end - 16
+		for p <= limit {
+			v1 = XxhRound(v1, ReadU32LE(data, p))
+			v2 = XxhRound(v2, ReadU32LE(data, p + 4))
+			v3 = XxhRound(v3, ReadU32LE(data, p + 8))
+			v4 = XxhRound(v4, ReadU32LE(data, p + 12))
+			p += 16
+		}
+		h32 = XxhRotl32(v1, 1 as U32) + XxhRotl32(v2, 7 as U32) + XxhRotl32(v3, 12 as U32) + XxhRotl32(v4, 18 as U32)
+	} else {
+		h32 = seed + XXH_PRIME32_5
+	}
+
+	h32 = h32 + length as U32
+
+	for p + 4 <= end {
+		h32 = h32 + ReadU32LE(data, p) * XXH_PRIME32_3
+		h32 = XxhRotl32(h32, 17 as U32) * XXH_PRIME32_4
+		p += 4
+	}
+
+	for p < end {
+		h32 = h32 + data[p] as U32 * XXH_PRIME32_5
+		h32 = XxhRotl32(h32, 11 as U32) * XXH_PRIME32_1
+		p += 1
+	}
+
+	XxhAvalanche(h32)
+}
+
+/// Computes the 32-bit xxHash32 digest of `data` using `seed`.
+pub fun XxHash32(data: List[U8], seed: U32) -> U32 {
+	XxHash32Range(data, 0, data.Len(), seed)
+}
+
+/// Computes the 32-bit xxHash32 digest of a read-only byte slice `data` using `seed`.
+pub fun XxHash32Slice(data: Slice[U8], seed: U32) -> U32 {
+	let length = data.Len()
+	var p: I64 = 0
+	var h32: U32 = 0 as U32
+
+	if length >= 16 {
+		var v1 = seed + XXH_PRIME32_1 + XXH_PRIME32_2
+		var v2 = seed + XXH_PRIME32_2
+		var v3 = seed
+		var v4 = seed - XXH_PRIME32_1
+		let limit = length - 16
+		for p <= limit {
+			let l1 = data[p] as U32 | data[p + 1] as U32 << 8 | data[p + 2] as U32 << 16 | data[p + 3] as U32 << 24
+			let l2 = data[p + 4] as U32 | data[p + 5] as U32 << 8 | data[p + 6] as U32 << 16 | data[p + 7] as U32 << 24
+			let l3 = data[p + 8] as U32 | data[p + 9] as U32 << 8 | data[p + 10] as U32 << 16 | data[p + 11] as U32 << 24
+			let l4 = data[p + 12] as U32 | data[p + 13] as U32 << 8 | data[p + 14] as U32 << 16 | data[p + 15] as U32 << 24
+			v1 = XxhRound(v1, l1)
+			v2 = XxhRound(v2, l2)
+			v3 = XxhRound(v3, l3)
+			v4 = XxhRound(v4, l4)
+			p += 16
+		}
+		h32 = XxhRotl32(v1, 1 as U32) + XxhRotl32(v2, 7 as U32) + XxhRotl32(v3, 12 as U32) + XxhRotl32(v4, 18 as U32)
+	} else {
+		h32 = seed + XXH_PRIME32_5
+	}
+
+	h32 = h32 + length as U32
+
+	for p + 4 <= length {
+		let lane = data[p] as U32 | data[p + 1] as U32 << 8 | data[p + 2] as U32 << 16 | data[p + 3] as U32 << 24
+		h32 = h32 + lane * XXH_PRIME32_3
+		h32 = XxhRotl32(h32, 17 as U32) * XXH_PRIME32_4
+		p += 4
+	}
+
+	for p < length {
+		h32 = h32 + data[p] as U32 * XXH_PRIME32_5
+		h32 = XxhRotl32(h32, 11 as U32) * XXH_PRIME32_1
+		p += 1
+	}
+
+	XxhAvalanche(h32)
+}
+
+/// Computes the 32-bit xxHash32 digest of the raw bytes of `s` using `seed`.
+pub fun XxHash32String(s: String, seed: U32) -> U32 {
+	XxHash32Slice(s.Bytes(), seed)
+}
+
+/// Incremental streaming xxHash32 hasher.
+pub struct XxHash32Hasher {
+	seed: U32
+	totalLen: U64
+	v1: U32
+	v2: U32
+	v3: U32
+	v4: U32
+	mem: List[U8]
+}
+
+def XxHash32Hasher {
+	/// Creates a new streaming `XxHash32Hasher` initialized with `seed`.
+	pub fun New(seed: U32) -> XxHash32Hasher {
+		XxHash32Hasher{
+			seed: seed
+			totalLen: 0 as U64
+			v1: seed + XXH_PRIME32_1 + XXH_PRIME32_2
+			v2: seed + XXH_PRIME32_2
+			v3: seed
+			v4: seed - XXH_PRIME32_1
+			mem: []
+		}
+	}
+
+	/// Resets this hasher to its initial state with `seed`.
+
+	pub fun Reset(var self, seed: U32) {
+		self.seed = seed
+		self.totalLen = 0 as U64
+		self.v1 = seed + XXH_PRIME32_1 + XXH_PRIME32_2
+		self.v2 = seed + XXH_PRIME32_2
+		self.v3 = seed
+		self.v4 = seed - XXH_PRIME32_1
+		self.mem.Clear()
+	}
+
+	/// Feeds bytes from `data[start..end]` into the hasher.
+
+	fun UpdateRange(var self, data: List[U8], start: I64, end: I64) {
+		let n = end - start
+		if n <= 0 { return }
+		self.totalLen = self.totalLen + n as U64
+		var p = start
+
+		if self.mem.Len() > 0 {
+			for self.mem.Len() < 16 && p < end {
+				self.mem.Push(data[p])
+				p += 1
+			}
+			if self.mem.Len() == 16 {
+				self.v1 = XxhRound(self.v1, ReadU32LE(self.mem, 0))
+				self.v2 = XxhRound(self.v2, ReadU32LE(self.mem, 4))
+				self.v3 = XxhRound(self.v3, ReadU32LE(self.mem, 8))
+				self.v4 = XxhRound(self.v4, ReadU32LE(self.mem, 12))
+				self.mem.Clear()
+			}
+		}
+
+		for p + 16 <= end {
+			self.v1 = XxhRound(self.v1, ReadU32LE(data, p))
+			self.v2 = XxhRound(self.v2, ReadU32LE(data, p + 4))
+			self.v3 = XxhRound(self.v3, ReadU32LE(data, p + 8))
+			self.v4 = XxhRound(self.v4, ReadU32LE(data, p + 12))
+			p += 16
+		}
+
+		for p < end {
+			self.mem.Push(data[p])
+			p += 1
+		}
+	}
+
+	/// Feeds all bytes of `data` into the hasher.
+
+	pub fun Update(var self, data: List[U8]) {
+		self.UpdateRange(data, 0, data.Len())
+	}
+
+	/// Feeds all bytes of `data` into the hasher.
+
+	pub fun UpdateSlice(var self, data: Slice[U8]) {
+		let n = data.Len()
+		if n <= 0 { return }
+		self.totalLen = self.totalLen + n as U64
+		var p: I64 = 0
+
+		if self.mem.Len() > 0 {
+			for self.mem.Len() < 16 && p < n {
+				self.mem.Push(data[p])
+				p += 1
+			}
+			if self.mem.Len() == 16 {
+				self.v1 = XxhRound(self.v1, ReadU32LE(self.mem, 0))
+				self.v2 = XxhRound(self.v2, ReadU32LE(self.mem, 4))
+				self.v3 = XxhRound(self.v3, ReadU32LE(self.mem, 8))
+				self.v4 = XxhRound(self.v4, ReadU32LE(self.mem, 12))
+				self.mem.Clear()
+			}
+		}
+
+		for p + 16 <= n {
+			let l1 = data[p] as U32 | data[p + 1] as U32 << 8 | data[p + 2] as U32 << 16 | data[p + 3] as U32 << 24
+			let l2 = data[p + 4] as U32 | data[p + 5] as U32 << 8 | data[p + 6] as U32 << 16 | data[p + 7] as U32 << 24
+			let l3 = data[p + 8] as U32 | data[p + 9] as U32 << 8 | data[p + 10] as U32 << 16 | data[p + 11] as U32 << 24
+			let l4 = data[p + 12] as U32 | data[p + 13] as U32 << 8 | data[p + 14] as U32 << 16 | data[p + 15] as U32 << 24
+			self.v1 = XxhRound(self.v1, l1)
+			self.v2 = XxhRound(self.v2, l2)
+			self.v3 = XxhRound(self.v3, l3)
+			self.v4 = XxhRound(self.v4, l4)
+			p += 16
+		}
+
+		for p < n {
+			self.mem.Push(data[p])
+			p += 1
+		}
+	}
+
+	/// Computes the final 32-bit xxHash32 digest without mutating the hasher state.
+
+	pub fun Digest(self) -> U32 {
+		var h32: U32 = 0 as U32
+		if self.totalLen >= 16 as U64 {
+			h32 = XxhRotl32(self.v1, 1 as U32) + XxhRotl32(self.v2, 7 as U32) + XxhRotl32(self.v3, 12 as U32) + XxhRotl32(self.v4, 18 as U32)
+		} else {
+			h32 = self.seed + XXH_PRIME32_5
+		}
+
+		h32 = h32 + self.totalLen as U32
+
+		let mLen = self.mem.Len()
+		var p: I64 = 0
+		for p + 4 <= mLen {
+			h32 = h32 + ReadU32LE(self.mem, p) * XXH_PRIME32_3
+			h32 = XxhRotl32(h32, 17 as U32) * XXH_PRIME32_4
+			p += 4
+		}
+
+		for p < mLen {
+			h32 = h32 + self.mem[p] as U32 * XXH_PRIME32_5
+			h32 = XxhRotl32(h32, 11 as U32) * XXH_PRIME32_1
+			p += 1
+		}
+
+		XxhAvalanche(h32)
+	}
+}

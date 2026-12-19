@@ -1,0 +1,125 @@
+//! Pure-Lin, zero-dependency LZ4 block and frame compression library.
+//!
+//! Implements the LZ4 Block format, the standard LZ4 Frame format (v1.6.x),
+//! and xxHash32 checksums without any external dependencies.
+
+/// Classification of an LZ4 compression or decompression failure.
+pub enum Lz4ErrorKind {
+	InvalidMagic
+	UnsupportedVersion
+	UnsupportedFeature
+	MalformedHeader
+	MalformedBlock
+	InvalidOffset
+	UnexpectedEof
+	ChecksumMismatch
+	ContentSizeMismatch
+	OutputTooLarge
+	InvalidArgument
+}
+
+def Lz4ErrorKind: ToString {
+	/// Returns the canonical lowercase name of this error kind.
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidMagic => "invalid magic"
+			.UnsupportedVersion => "unsupported version"
+			.UnsupportedFeature => "unsupported feature"
+			.MalformedHeader => "malformed header"
+			.MalformedBlock => "malformed block"
+			.InvalidOffset => "invalid offset"
+			.UnexpectedEof => "unexpected eof"
+			.ChecksumMismatch => "checksum mismatch"
+			.ContentSizeMismatch => "content size mismatch"
+			.OutputTooLarge => "output too large"
+			.InvalidArgument => "invalid argument"
+		}
+	}
+}
+
+/// Structured LZ4 error carrying a machine-matchable `kind` and a human-readable `message`.
+pub struct Lz4Error {
+	pub kind: Lz4ErrorKind
+	pub message: String
+}
+
+def Lz4Error {
+	/// Creates a new `Lz4Error` with `kind` and `message`.
+	pub fun New(kind: Lz4ErrorKind, message: String) -> Lz4Error {
+		Lz4Error{ kind: kind; message: message }
+	}
+}
+
+def Lz4Error: ToString {
+	/// Formats this error as `message`, or as the `kind` name when `message` is empty.
+	pub fun ToString(self) -> String {
+		if self.message.Len() == 0 { return self.kind.ToString() }
+		self.message
+	}
+}
+
+/// Copies all bytes from a read-only `Slice[U8]` into a newly allocated `List[U8]`.
+pub fun BytesFromSlice(data: Slice[U8]) -> List[U8] {
+	let out: List[U8] = []
+	let n = data.Len()
+	var i: I64 = 0
+	for i < n {
+		out.Push(data[i])
+		i += 1
+	}
+	out
+}
+
+/// Copies the raw UTF-8 bytes of `s` into a newly allocated `List[U8]`.
+pub fun BytesFromString(s: String) -> List[U8] {
+	let out: List[U8] = []
+	let n = s.Len()
+	var i: I64 = 0
+	for i < n {
+		out.Push(s.ByteAt(i))
+		i += 1
+	}
+	out
+}
+
+/// Converts raw bytes in `data` into a `String` without UTF-8 validation.
+pub fun BytesToString(data: List[U8]) -> String {
+	let sb = StringBuilder.New()
+	let n = data.Len()
+	var i: I64 = 0
+	for i < n {
+		sb.AppendByte(data[i])
+		i += 1
+	}
+	sb.Build()
+}
+
+fun ReadU16LE(data: List[U8], off: I64) -> I64 {
+	data[off] as I64 | data[off + 1] as I64 << 8
+}
+
+fun ReadU32LE(data: List[U8], off: I64) -> U32 {
+	let b0 = data[off] as U32
+	let b1 = data[off + 1] as U32
+	let b2 = data[off + 2] as U32
+	let b3 = data[off + 3] as U32
+	b0 | b1 << 8 | b2 << 16 | b3 << 24
+}
+
+fun ReadU64LE(data: List[U8], off: I64) -> U64 {
+	let lo = ReadU32LE(data, off) as U64
+	let hi = ReadU32LE(data, off + 4) as U64
+	lo | hi << 32
+}
+
+fun WriteU32LE(out: List[U8], val: U32) {
+	out.Push((val & 0xFF as U32) as U8)
+	out.Push((val >> 8 & 0xFF as U32) as U8)
+	out.Push((val >> 16 & 0xFF as U32) as U8)
+	out.Push((val >> 24 & 0xFF as U32) as U8)
+}
+
+fun WriteU64LE(out: List[U8], val: U64) {
+	WriteU32LE(out, (val & 0xFFFFFFFF as U64) as U32)
+	WriteU32LE(out, (val >> 32 & 0xFFFFFFFF as U64) as U32)
+}
