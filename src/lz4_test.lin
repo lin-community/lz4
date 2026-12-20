@@ -565,6 +565,12 @@ fun TestFrameCompressedBlockHeaderAndErrorFormatting(t: ^testing.Test) {
 		.Err(e) => t.Error(e.ToString())
 	}
 
+	// CompressBlockBound saturates instead of overflowing near I64.Max
+	t.Equal(CompressBlockBound(0), 0)
+	t.Equal(CompressBlockBound(-5), 0)
+	t.Assert(CompressBlockBound(9223372036854775807) > 0)
+	t.Equal(CompressBlockBound(9223372036854775807), 9223372036854775807)
+
 	// Error formatting & BlockMaxSize helpers
 	t.Equal(BlockMaxSize.Size64KB.Bytes(), 65536)
 	t.Equal(BlockMaxSize.Size256KB.Bytes(), 262144)

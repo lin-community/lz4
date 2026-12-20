@@ -19,6 +19,7 @@ Pure-Lin, zero-dependency LZ4 block and frame compression library with built-in 
   - Automatic uncompressed block fallback (`0x80000000` flag) for incompressible chunks
   - Optional per-block checksums, content size, and default content checksum
   - Independent and linked (dependent) blocks, concatenated frames, and skippable frames (`0x184D2A50..0x184D2A5F`)
+  - **Untrusted input**: `Decompress` uses `I64.Max` as its output limit (unbounded expansion); use `DecompressWithLimit(src, maxBytes)` when decoding untrusted frames.
 - **Pure-Lin xxHash32**: `XxHash32`, `XxHash32Slice`, `XxHash32String`, and streaming `XxHash32Hasher`.
 - **Zero external dependencies**: Pure Lin standard library only.
 
@@ -67,6 +68,7 @@ lin test --no-cache -v .
   - 不可压缩数据自动回退为未压缩块（`0x80000000` 标志位）
   - 可选块级校验和、原始内容长度字段及默认内容校验和
   - 独立块与依赖块解码、多帧拼接与 Skippable Frame（`0x184D2A50..0x184D2A5F`）
+  - **不可信输入**：`Decompress` 默认输出上限为 `I64.Max`（可无限膨胀）；解码不可信帧时请使用 `DecompressWithLimit(src, maxBytes)`。
 - **纯 Lin xxHash32**：提供 `XxHash32`、`XxHash32Slice`、`XxHash32String` 与流式 `XxHash32Hasher`。
 - **零外部依赖**：纯 Lin 实现，无需任何 C 库或第三方依赖。
 

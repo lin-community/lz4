@@ -345,6 +345,10 @@ pub fun DecompressWithLimit(src: List[U8], maxOutputSize: I64) -> List[U8] ! Lz4
 }
 
 /// Decompresses one or more concatenated standard LZ4 frames from `src`.
+///
+/// WARNING: this convenience entry point uses `I64.Max` as the output limit, so
+/// maliciously crafted frames can expand without bound (memory/CPU DoS). When
+/// decompressing untrusted data, prefer `DecompressWithLimit`.
 pub fun Decompress(src: List[U8]) -> List[U8] ! Lz4Error {
 	DecompressWithLimit(src, LZ4_DEFAULT_MAX_OUTPUT)
 }

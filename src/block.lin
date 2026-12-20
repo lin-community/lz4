@@ -17,10 +17,12 @@ const LZ4_HASH_PRIME: U32 = 2654435761 as U32
 
 /// Returns the maximum possible compressed size in bytes for an LZ4 block of `inputSize` bytes.
 ///
-/// Returns `0` if `inputSize <= 0`.
+/// Returns `0` if `inputSize <= 0`. Saturates at `I64.Max` if the bound would overflow.
 pub fun CompressBlockBound(inputSize: I64) -> I64 {
 	if inputSize <= 0 { return 0 }
-	inputSize + inputSize / 255 + 16
+	let extra = inputSize / 255 + 16
+	if inputSize > 9223372036854775807 - extra { return 9223372036854775807 }
+	inputSize + extra
 }
 
 fun Lz4Hash4(val: U32) -> I64 {
