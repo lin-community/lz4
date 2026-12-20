@@ -524,6 +524,20 @@ fun TestFrameCorruptionAndTruncationErrors(t: ^testing.Test) {
 		.Err(e) => t.Assert(e.kind == .OutputTooLarge)
 	}
 
+	// Exact limit succeeds, one byte less fails, negative limit is rejected
+	match DecompressWithLimit(valid, src.Len()) {
+		.Ok(dec) => AssertBytesEqual(t, dec, src, "limit exact")
+		.Err(e) => t.Error(e.ToString())
+	}
+	match DecompressWithLimit(valid, src.Len() - 1) {
+		.Ok(_) => t.Error("expected OutputTooLarge for limit-1")
+		.Err(e) => t.Assert(e.kind == .OutputTooLarge)
+	}
+	match DecompressWithLimit(valid, -1) {
+		.Ok(_) => t.Error("expected InvalidArgument for negative limit")
+		.Err(e) => t.Assert(e.kind == .InvalidArgument)
+	}
+
 	// 10. Block size exceeding frame blockMaxSize (64KB = 65536, claim 65537)
 	let tooBigBlk: List[U8] = [0x04 as U8, 0x22 as U8, 0x4D as U8, 0x18 as U8, 0x60 as U8, 0x40 as U8]
 	let tooBigHc = (XxHash32Range(tooBigBlk, 4, 6, 0 as U32) >> 8 & 0xFF as U32) as U8
@@ -568,6 +582,8 @@ fun TestFrameCompressedBlockHeaderAndErrorFormatting(t: ^testing.Test) {
 	// CompressBlockBound saturates instead of overflowing near I64.Max
 	t.Equal(CompressBlockBound(0), 0)
 	t.Equal(CompressBlockBound(-5), 0)
+	t.Equal(CompressBlockBound(1000), 1019)
+	t.Equal(CompressBlockBound(9223372036854775000), 9223372036854775807)
 	t.Assert(CompressBlockBound(9223372036854775807) > 0)
 	t.Equal(CompressBlockBound(9223372036854775807), 9223372036854775807)
 
