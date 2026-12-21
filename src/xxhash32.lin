@@ -140,7 +140,7 @@ def XxHash32Hasher {
 			v2: seed + XXH_PRIME32_2
 			v3: seed
 			v4: seed - XXH_PRIME32_1
-			mem: []
+			mem: List[U8].WithCapacity(16)
 		}
 	}
 

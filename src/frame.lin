@@ -68,7 +68,16 @@ def FrameOptions {
 
 /// Compresses `src` into a standard LZ4 frame using `opts`.
 pub fun CompressWithOptions(src: List[U8], opts: FrameOptions) -> List[U8] {
-	let out: List[U8] = []
+	let maxBlock = opts.blockMaxSize.Bytes()
+	let totalLen = src.Len()
+	let blockCount = if totalLen == 0 { 0 } else { (totalLen - 1) / maxBlock + 1 }
+	let headerLen: I64 = 7 + (if opts.contentSize { 8 } else { 0 })
+	let perBlockOverhead: I64 = 4 + (if opts.blockChecksum { 4 } else { 0 })
+	let trailerLen: I64 = 4 + (if opts.contentChecksum { 4 } else { 0 })
+	let overhead = headerLen + blockCount * perBlockOverhead + trailerLen
+	let maxCap = if totalLen > 9223372036854775807 - overhead { totalLen } else { totalLen + overhead }
+	let initialCap = if maxCap < 16384 { maxCap } else { 16384 }
+	let out = List[U8].WithCapacity(initialCap)
 
 	// 1. Magic Number (4 bytes, little-endian)
 	WriteU32LE(out, LZ4_FRAME_MAGIC)
@@ -98,8 +107,6 @@ pub fun CompressWithOptions(src: List[U8], opts: FrameOptions) -> List[U8] {
 	out.Push(hc)
 
 	// 3. Data Blocks
-	let maxBlock = opts.blockMaxSize.Bytes()
-	let totalLen = src.Len()
 	var pos: I64 = 0
 	for pos < totalLen {
 		let rem = totalLen - pos
@@ -109,11 +116,7 @@ pub fun CompressWithOptions(src: List[U8], opts: FrameOptions) -> List[U8] {
 		if compressed.Len() < chunkLen {
 			WriteU32LE(out, compressed.Len() as U32)
 			let blockStart = out.Len()
-			var i: I64 = 0
-			for i < compressed.Len() {
-				out.Push(compressed[i])
-				i += 1
-			}
+			out.AppendSlice(compressed[0..compressed.Len()])
 			if opts.blockChecksum {
 				WriteU32LE(out, XxHash32Range(out, blockStart, out.Len(), 0 as U32))
 			}
@@ -121,11 +124,7 @@ pub fun CompressWithOptions(src: List[U8], opts: FrameOptions) -> List[U8] {
 			// Store uncompressed when compression does not shrink the block.
 			WriteU32LE(out, chunkLen as U32 | LZ4_BLOCK_UNCOMPRESSED_FLAG)
 			let blockStart = out.Len()
-			var i: I64 = 0
-			for i < chunkLen {
-				out.Push(src[pos + i])
-				i += 1
-			}
+			out.AppendSlice(src[pos..pos + chunkLen])
 			if opts.blockChecksum {
 				WriteU32LE(out, XxHash32Range(out, blockStart, out.Len(), 0 as U32))
 			}
@@ -178,7 +177,9 @@ pub fun DecompressWithLimit(src: List[U8], maxOutputSize: I64) -> List[U8] ! Lz4
 		return .Err(Lz4Error.New(.UnexpectedEof, "lz4: input shorter than 4-byte frame magic"))
 	}
 
-	let out: List[U8] = []
+	let est = if srcLen > (9223372036854775807 - 64) / 2 { 9223372036854775807 } else { srcLen * 2 + 64 }
+	let initialCap = if est < maxOutputSize { est } else { maxOutputSize }
+	let out = List[U8].WithCapacity(initialCap)
 	var pos: I64 = 0
 
 	for pos < srcLen {
@@ -264,6 +265,11 @@ pub fun DecompressWithLimit(src: List[U8], maxOutputSize: I64) -> List[U8] ! Lz4
 			return .Err(Lz4Error.New(.UnsupportedFeature, "lz4: preset dictionaries are not supported"))
 		}
 
+		// Reject declared content sizes beyond the output budget before decoding any blocks.
+		if hasContentSize && expectedContentSize > maxOutputSize as U64 {
+			return .Err(Lz4Error.New(.OutputTooLarge, "lz4: declared content size exceeds maxOutputSize"))
+		}
+
 		let frameOutStart = out.Len()
 
 		// Decode data blocks until EndMark (0x00000000)
@@ -306,11 +312,7 @@ pub fun DecompressWithLimit(src: List[U8], maxOutputSize: I64) -> List[U8] ! Lz4
 				if blockSize > remainingBudget {
 					return .Err(Lz4Error.New(.OutputTooLarge, "lz4: decompressed output exceeds maxOutputSize"))
 				}
-				var i = blockStart
-				for i < blockEnd {
-					out.Push(src[i])
-					i += 1
-				}
+				out.AppendSlice(src[blockStart..blockEnd])
 			} else {
 				let blockOutStart = out.Len()
 				let blockLimit = if blockMaxSize < remainingBudget { blockMaxSize } else { remainingBudget }

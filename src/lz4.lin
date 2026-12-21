@@ -60,38 +60,27 @@ def Lz4Error: ToString {
 
 /// Copies all bytes from a read-only `Slice[U8]` into a newly allocated `List[U8]`.
 pub fun BytesFromSlice(data: Slice[U8]) -> List[U8] {
-	let out: List[U8] = []
 	let n = data.Len()
-	var i: I64 = 0
-	for i < n {
-		out.Push(data[i])
-		i += 1
+	let out = List[U8].WithCapacity(n)
+	if n > 0 {
+		out.AppendSlice(data)
 	}
 	out
 }
 
 /// Copies the raw UTF-8 bytes of `s` into a newly allocated `List[U8]`.
 pub fun BytesFromString(s: String) -> List[U8] {
-	let out: List[U8] = []
 	let n = s.Len()
-	var i: I64 = 0
-	for i < n {
-		out.Push(s.ByteAt(i))
-		i += 1
+	let out = List[U8].WithCapacity(n)
+	if n > 0 {
+		out.AppendSlice(s.Bytes())
 	}
 	out
 }
 
 /// Converts raw bytes in `data` into a `String` without UTF-8 validation.
 pub fun BytesToString(data: List[U8]) -> String {
-	let sb = StringBuilder.New()
-	let n = data.Len()
-	var i: I64 = 0
-	for i < n {
-		sb.AppendByte(data[i])
-		i += 1
-	}
-	sb.Build()
+	String.FromBytes(data)
 }
 
 fun ReadU16LE(data: List[U8], off: I64) -> I64 {

@@ -47,23 +47,20 @@ fun EmitLastLiterals(src: List[U8], anchor: I64, end: I64, out: List[U8]) {
 	} else {
 		out.Push((litLen << 4) as U8)
 	}
-	var i = anchor
-	for i < end {
-		out.Push(src[i])
-		i += 1
-	}
+	out.AppendSlice(src[anchor..end])
 }
 
 fun CompressBlockRange(src: List[U8], start: I64, end: I64) -> List[U8] {
-	let out: List[U8] = []
 	let srcLen = end - start
-	if srcLen <= 0 { return out }
+	if srcLen <= 0 { return [] }
+	let initialCap = if srcLen < 16384 { srcLen } else { 16384 }
+	let out = List[U8].WithCapacity(initialCap)
 	if srcLen < LZ4_MIN_LENGTH {
 		EmitLastLiterals(src, start, end, out)
 		return out
 	}
 
-	let table: List[I64] = []
+	let table = List[I64].WithCapacity(LZ4_HASH_SIZE)
 	var ti: I64 = 0
 	for ti < LZ4_HASH_SIZE {
 		table.Push(-1)
@@ -130,10 +127,8 @@ fun CompressBlockRange(src: List[U8], start: I64, end: I64) -> List[U8] {
 			EmitLengthExtra(out, litLen - 15)
 		}
 
-		var li = anchor
-		for li < ip {
-			out.Push(src[li])
-			li += 1
+		if ip > anchor {
+			out.AppendSlice(src[anchor..ip])
 		}
 
 		out.Push((offset & 0xFF) as U8)
@@ -200,10 +195,8 @@ fun DecompressBlockInto(src: List[U8], start: I64, end: I64, out: List[U8], bloc
 			return .Err(Lz4Error.New(.OutputTooLarge, "lz4: decompressed block exceeds maxOutputSize"))
 		}
 
-		var li: I64 = 0
-		for li < litLen {
-			out.Push(src[ip + li])
-			li += 1
+		if litLen > 0 {
+			out.AppendSlice(src[ip..ip + litLen])
 		}
 		ip += litLen
 
@@ -247,12 +240,18 @@ fun DecompressBlockInto(src: List[U8], start: I64, end: I64, out: List[U8], bloc
 			return .Err(Lz4Error.New(.OutputTooLarge, "lz4: decompressed block exceeds maxOutputSize"))
 		}
 
-		// Copy byte-by-byte to support overlapping matches (e.g. offset == 1 RLE).
 		let matchStart = out.Len() - offset
-		var mi: I64 = 0
-		for mi < matchLen {
-			out.Push(out[matchStart + mi])
-			mi += 1
+		if offset >= matchLen {
+			// Non-overlapping match: bulk copy from already-produced history.
+			out.AppendSlice(out[matchStart..matchStart + matchLen])
+		} else {
+			// Overlapping match (e.g. offset == 1 RLE) must copy byte-by-byte.
+			out.Reserve(matchLen)
+			var mi: I64 = 0
+			for mi < matchLen {
+				out.Push(out[matchStart + mi])
+				mi += 1
+			}
 		}
 	}
 
@@ -264,8 +263,17 @@ fun DecompressBlockInto(src: List[U8], start: I64, end: I64, out: List[U8], bloc
 /// Returns `Lz4Error` on truncated input, invalid offsets, malformed sequences,
 /// or if the output would exceed `maxOutputSize`.
 pub fun DecompressBlock(src: List[U8], maxOutputSize: I64) -> List[U8] ! Lz4Error {
-	let out: List[U8] = []
-	try DecompressBlockInto(src, 0, src.Len(), out, 0, 0, maxOutputSize)
+	let srcLen = src.Len()
+	let est = if srcLen > (9223372036854775807 - 64) / 4 { 9223372036854775807 } else { srcLen * 4 + 64 }
+	let cap = if maxOutputSize <= 0 {
+		0
+	} else if est < maxOutputSize {
+		est
+	} else {
+		maxOutputSize
+	}
+	let out = List[U8].WithCapacity(cap)
+	try DecompressBlockInto(src, 0, srcLen, out, 0, 0, maxOutputSize)
 	.Ok(out)
 }
 
