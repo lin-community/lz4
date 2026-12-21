@@ -701,3 +701,98 @@ fun TestFrameDeclaredContentSizeAndUncompressedBounds(t: ^testing.Test) {
 		.Err(e) => t.Error(e.ToString())
 	}
 }
+
+fun MakeUncompressedFrameWithContentSize(payload: List[U8], declaredSize: U64) -> List[U8] {
+	let out: List[U8] = []
+	WriteU32LE(out, 0x184D2204 as U32)
+	let descStart = out.Len()
+	out.Push(0x68 as U8) // version 01, B.Indep=1, ContentSize=1, no checksum
+	out.Push(0x40 as U8) // 64KB blocks
+	WriteU64LE(out, declaredSize)
+	let hc = (XxHash32Range(out, descStart, out.Len(), 0 as U32) >> 8 & 0xFF as U32) as U8
+	out.Push(hc)
+	if payload.Len() > 0 {
+		WriteU32LE(out, payload.Len() as U32 | 0x80000000 as U32)
+		out.AppendSlice(payload[0..payload.Len()])
+	}
+	WriteU32LE(out, 0 as U32)
+	out
+}
+
+@Test
+fun TestBlockSelfAppendReserveNearCapacity(t: ^testing.Test) {
+	// 32 literals, then 15 non-overlapping matches (offset=32, matchLen=32).
+	// Output grows to 512 bytes while the initial WithCapacity estimate is 440 bytes,
+	// forcing `out` to reallocate during a self-append copy.
+	let prefix = BytesFromString("ABCDEFGHIJKLMNOPQRSTUVWXYZ012345")
+	let raw: List[U8] = [0xFF as U8, 17 as U8]
+	for b in prefix {
+		raw.Push(b)
+	}
+	raw.Push(0x20 as U8)
+	raw.Push(0x00 as U8)
+	raw.Push(13 as U8)
+	var m: I64 = 0
+	for m < 14 {
+		raw.Push(0x0F as U8)
+		raw.Push(0x20 as U8)
+		raw.Push(0x00 as U8)
+		raw.Push(13 as U8)
+		m += 1
+	}
+	raw.Push(0x00 as U8)
+
+	match DecompressBlock(raw, 1024) {
+		.Ok(dec) => {
+			t.Equal(dec.Len(), 512)
+			var i: I64 = 0
+			for i < dec.Len() {
+				if dec[i] != prefix[i % 32] {
+					t.Error("byte mismatch at index ${i}")
+					return
+				}
+				i += 1
+			}
+		}
+		.Err(e) => t.Error(e.ToString())
+	}
+}
+
+@Test
+fun TestFrameMultiFrameCumulativeContentSizeBudget(t: ^testing.Test) {
+	let f1 = MakeUncompressedFrameWithContentSize(BytesFromString("abc"), 3 as U64)
+	let f2 = MakeUncompressedFrameWithContentSize(BytesFromString("de"), 2 as U64)
+	let combined: List[U8] = []
+	combined.AppendSlice(f1[0..f1.Len()])
+	combined.AppendSlice(f2[0..f2.Len()])
+
+	// Exact cumulative budget succeeds.
+	match DecompressWithLimit(combined, 5) {
+		.Ok(dec) => t.Equal(BytesToString(dec), "abcde")
+		.Err(e) => t.Error(e.ToString())
+	}
+	// One byte below cumulative declared total is rejected.
+	match DecompressWithLimit(combined, 4) {
+		.Ok(_) => t.Error("expected OutputTooLarge for cumulative limit 4")
+		.Err(e) => t.Assert(e.kind == .OutputTooLarge)
+	}
+	// Second frame declares 2 bytes, but only 1 remains after first frame (3 bytes).
+	// Precheck must catch it as OutputTooLarge before decoding blocks.
+	let fEmptyDeclared = MakeUncompressedFrameWithContentSize(BytesFromString(""), 2 as U64)
+	let combinedEarly: List[U8] = []
+	combinedEarly.AppendSlice(f1[0..f1.Len()])
+	combinedEarly.AppendSlice(fEmptyDeclared[0..fEmptyDeclared.Len()])
+	match DecompressWithLimit(combinedEarly, 4) {
+		.Ok(_) => t.Error("expected OutputTooLarge for declared size over remaining budget")
+		.Err(e) => t.Assert(e.kind == .OutputTooLarge)
+	}
+	// Declared content size of 0 in a trailing frame at an exactly full budget is valid.
+	let fZero = MakeUncompressedFrameWithContentSize(BytesFromString(""), 0 as U64)
+	let combinedFull: List[U8] = []
+	combinedFull.AppendSlice(f1[0..f1.Len()])
+	combinedFull.AppendSlice(fZero[0..fZero.Len()])
+	match DecompressWithLimit(combinedFull, 3) {
+		.Ok(dec) => t.Equal(BytesToString(dec), "abc")
+		.Err(e) => t.Error(e.ToString())
+	}
+}

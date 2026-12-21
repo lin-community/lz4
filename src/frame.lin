@@ -265,9 +265,12 @@ pub fun DecompressWithLimit(src: List[U8], maxOutputSize: I64) -> List[U8] ! Lz4
 			return .Err(Lz4Error.New(.UnsupportedFeature, "lz4: preset dictionaries are not supported"))
 		}
 
-		// Reject declared content sizes beyond the output budget before decoding any blocks.
-		if hasContentSize && expectedContentSize > maxOutputSize as U64 {
-			return .Err(Lz4Error.New(.OutputTooLarge, "lz4: declared content size exceeds maxOutputSize"))
+		// Reject declared content sizes beyond the remaining output budget before decoding any blocks.
+		if hasContentSize {
+			let producedSoFar = out.Len()
+			if producedSoFar > maxOutputSize || expectedContentSize > (maxOutputSize - producedSoFar) as U64 {
+				return .Err(Lz4Error.New(.OutputTooLarge, "lz4: declared content size exceeds maxOutputSize"))
+			}
 		}
 
 		let frameOutStart = out.Len()

@@ -243,6 +243,8 @@ fun DecompressBlockInto(src: List[U8], start: I64, end: I64, out: List[U8], bloc
 		let matchStart = out.Len() - offset
 		if offset >= matchLen {
 			// Non-overlapping match: bulk copy from already-produced history.
+			// Reserve first so AppendSlice cannot reallocate `out` while its source slice is live.
+			out.Reserve(matchLen)
 			out.AppendSlice(out[matchStart..matchStart + matchLen])
 		} else {
 			// Overlapping match (e.g. offset == 1 RLE) must copy byte-by-byte.
