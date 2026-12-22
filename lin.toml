@@ -1,6 +1,6 @@
 [package]
 name = "lz4"
-version = "0.1.1"
+version = "0.1.2"
 lin = ">=0.20.0"
 entry = "src"
 description = "Pure-Lin, zero-dependency LZ4 block and frame compression library with xxHash32."
