@@ -796,3 +796,47 @@ fun TestFrameMultiFrameCumulativeContentSizeBudget(t: ^testing.Test) {
 		.Err(e) => t.Error(e.ToString())
 	}
 }
+
+@Test
+fun TestSliceEntryPointsPeriodicOverlapAndEmptyBoundaries(t: ^testing.Test) {
+	// Empty slice boundaries must not call AsPtr on zero-length storage.
+	t.Equal(XxHash32Slice(b"", 0 as U32), 0x02CC5D05 as U32)
+	t.Equal(XxHash32Slice(b"", 0x9E3779B1 as U32), 0x36B78AE7 as U32)
+
+	let emptyBlock = CompressBlockSlice(b"")
+	t.Equal(emptyBlock.Len(), 0)
+	match DecompressBlockSlice(b"", 0) {
+		.Ok(dec) => t.Equal(dec.Len(), 0)
+		.Err(e) => t.Error(e.ToString())
+	}
+	match DecompressBlockSlice(b"", -1) {
+		.Ok(_) => t.Error("expected InvalidArgument")
+		.Err(e) => t.Assert(e.kind == .InvalidArgument)
+	}
+
+	let emptyFrame = CompressSlice(b"")
+	match DecompressSlice(emptyFrame.AsSlice()) {
+		.Ok(dec) => t.Equal(dec.Len(), 0)
+		.Err(e) => t.Error(e.ToString())
+	}
+	match DecompressSlice(b"") {
+		.Ok(_) => t.Error("expected UnexpectedEof for empty frame slice")
+		.Err(e) => t.Assert(e.kind == .UnexpectedEof)
+	}
+
+	// Periodic patterns with offsets > 4 exercise the exponentially growing overlap copy path.
+	let patterns: List[Slice[U8]] = [b"ABCDEFG", b"0123456789ABC"]
+	for pattern in patterns {
+		let src = MakeRepeated(pattern, 4096)
+		let block = CompressBlockSlice(src.AsSlice())
+		match DecompressBlockSlice(block.AsSlice(), src.Len()) {
+			.Ok(dec) => AssertBytesEqual(t, dec, src, "periodic slice roundtrip")
+			.Err(e) => t.Error(e.ToString())
+		}
+		let frame = CompressSlice(src.AsSlice())
+		match DecompressSlice(frame.AsSlice()) {
+			.Ok(dec) => AssertBytesEqual(t, dec, src, "periodic frame slice roundtrip")
+			.Err(e) => t.Error(e.ToString())
+		}
+	}
+}

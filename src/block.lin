@@ -6,6 +6,9 @@
 //! - Byte-by-byte overlapping match copies (RLE offsets 1, 2, 3, 4, ...)
 //! - Strict bounds and overflow checking during decompression
 
+import core.bits as bits
+import core.mem as mem
+
 const LZ4_MIN_MATCH: I64 = 4
 const LZ4_LAST_LITERALS: I64 = 5
 const LZ4_MF_LIMIT: I64 = 12
@@ -25,239 +28,414 @@ pub fun CompressBlockBound(inputSize: I64) -> I64 {
 	inputSize + extra
 }
 
+@NoGC
+@Inline
 fun Lz4Hash4(val: U32) -> I64 {
 	(val * LZ4_HASH_PRIME >> (32 - LZ4_HASH_LOG) as U32) as I64
 }
 
-fun EmitLengthExtra(out: List[U8], extra: I64) {
-	var rem = extra
-	for rem >= 255 {
-		out.Push(255 as U8)
-		rem -= 255
+/// Emits the final literal run into a raw output buffer; returns `-1` if `dstCap` is exceeded.
+@NoGC
+fun EmitLastLiteralsKernel(src: *U8, anchor: I64, end: I64, dst: *U8, dstCap: I64, opIn: I64) -> I64 {
+	unsafe {
+		let litLen = end - anchor
+		if litLen <= 0 { return opIn }
+		let extraBytes = if litLen >= 15 { (litLen - 15) / 255 + 1 } else { 0 }
+		let need = 1 + extraBytes + litLen
+		if opIn > dstCap - need { return -1 }
+		var op = opIn
+		if litLen >= 15 {
+			dst[op] = 0xF0 as U8
+			op += 1
+			var rem = litLen - 15
+			for rem >= 255 {
+				dst[op] = 255 as U8
+				op += 1
+				rem -= 255
+			}
+			dst[op] = rem as U8
+			op += 1
+		} else {
+			dst[op] = (litLen << 4) as U8
+			op += 1
+		}
+		mem.Copy(dst + op, src + anchor, litLen)
+		op + litLen
 	}
-	out.Push(rem as U8)
 }
 
-fun EmitLastLiterals(src: List[U8], anchor: I64, end: I64, out: List[U8]) {
-	let litLen = end - anchor
-	if litLen <= 0 { return }
-	if litLen >= 15 {
-		out.Push(0xF0 as U8)
-		EmitLengthExtra(out, litLen - 15)
-	} else {
-		out.Push((litLen << 4) as U8)
-	}
-	out.AppendSlice(src[anchor..end])
-}
+/// Zero-allocation `@NoGC` LZ4 block compression kernel over raw source/destination pointers.
+///
+/// `table` must point to `LZ4_HASH_SIZE` `I64` slots. Returns the compressed byte count,
+/// or `-1` when the output would exceed `dstCap`.
+@NoGC
+fun CompressBlockKernel(src: *U8, start: I64, end: I64, dst: *U8, dstCap: I64, table: *I64) -> I64 {
+	unsafe {
+		let srcLen = end - start
+		mem.Set(table as *U8, 0xFF as U8, LZ4_HASH_SIZE * 8)
+		if srcLen < LZ4_MIN_LENGTH {
+			return EmitLastLiteralsKernel(src, start, end, dst, dstCap, 0)
+		}
 
-fun CompressBlockRange(src: List[U8], start: I64, end: I64) -> List[U8] {
-	let srcLen = end - start
-	if srcLen <= 0 { return [] }
-	let initialCap = if srcLen < 16384 { srcLen } else { 16384 }
-	let out = List[U8].WithCapacity(initialCap)
-	if srcLen < LZ4_MIN_LENGTH {
-		EmitLastLiterals(src, start, end, out)
-		return out
-	}
+		let mfLimit = end - LZ4_MF_LIMIT
+		let matchLimit = end - LZ4_LAST_LITERALS
+		var ip = start
+		var anchor = start
+		var op: I64 = 0
 
-	let table = List[I64].WithCapacity(LZ4_HASH_SIZE)
-	var ti: I64 = 0
-	for ti < LZ4_HASH_SIZE {
-		table.Push(-1)
-		ti += 1
-	}
+		table[Lz4Hash4(ReadU32LEPtr(src, ip))] = ip
+		ip += 1
 
-	let mfLimit = end - LZ4_MF_LIMIT
-	let matchLimit = end - LZ4_LAST_LITERALS
+		var searchMatchNb: I64 = 64
 
-	var ip = start
-	var anchor = start
-
-	// Record first position in hash table and start searching at start + 1.
-	table.Set(Lz4Hash4(ReadU32LE(src, ip)), ip)
-	ip += 1
-
-	var searchMatchNb: I64 = 64
-
-	for ip < mfLimit {
-		var refPos: I64 = -1
-		var step: I64 = 1
-
-		// Find a match
 		for ip < mfLimit {
-			let curVal = ReadU32LE(src, ip)
-			let h = Lz4Hash4(curVal)
-			let cand = table[h]
-			table.Set(h, ip)
+			var refPos: I64 = -1
+			var step: I64 = 1
 
-			if cand >= start && ip - cand <= LZ4_MAX_DISTANCE && ReadU32LE(src, cand) == curVal {
-				refPos = cand
-				break
+			for ip < mfLimit {
+				let curVal = ReadU32LEPtr(src, ip)
+				let h = Lz4Hash4(curVal)
+				let cand = table[h]
+				table[h] = ip
+
+				if cand >= start && ip - cand <= LZ4_MAX_DISTANCE && ReadU32LEPtr(src, cand) == curVal {
+					refPos = cand
+					break
+				}
+
+				step = searchMatchNb >> 6
+				searchMatchNb += 1
+				ip += step
 			}
 
-			step = searchMatchNb >> 6
-			searchMatchNb += 1
-			ip += step
+			if refPos < 0 { break }
+
+			// Catch up backwards while both literal run and match can extend left.
+			for ip > anchor && refPos > start && src[ip - 1] == src[refPos - 1] {
+				ip -= 1
+				refPos -= 1
+			}
+
+			let litLen = ip - anchor
+			let offset = ip - refPos
+
+			var matchLen = LZ4_MIN_MATCH
+			var fast = true
+			for ip + matchLen + 8 <= matchLimit && fast {
+				let a = mem.ReadUnaligned[U64]((src + refPos + matchLen) as *U64)
+				let b = mem.ReadUnaligned[U64]((src + ip + matchLen) as *U64)
+				if a == b {
+					matchLen += 8
+				} else {
+					matchLen += bits.TrailingZeros64(a ^ b) >> 3
+					fast = false
+				}
+			}
+			for ip + matchLen < matchLimit && src[refPos + matchLen] == src[ip + matchLen] {
+				matchLen += 1
+			}
+
+			let mlCode = matchLen - LZ4_MIN_MATCH
+			let litExtra = if litLen >= 15 { (litLen - 15) / 255 + 1 } else { 0 }
+			let mlExtra = if mlCode >= 15 { (mlCode - 15) / 255 + 1 } else { 0 }
+			let need = 1 + litExtra + litLen + 2 + mlExtra
+			if op > dstCap - need { return -1 }
+
+			let tokLit = if litLen >= 15 { 15 } else { litLen }
+			let tokMatch = if mlCode >= 15 { 15 } else { mlCode }
+			dst[op] = (tokLit << 4 | tokMatch) as U8
+			op += 1
+
+			if litLen >= 15 {
+				var rem = litLen - 15
+				for rem >= 255 {
+					dst[op] = 255 as U8
+					op += 1
+					rem -= 255
+				}
+				dst[op] = rem as U8
+				op += 1
+			}
+
+			if litLen > 0 {
+				mem.Copy(dst + op, src + anchor, litLen)
+				op += litLen
+			}
+
+			dst[op] = (offset & 0xFF) as U8
+			dst[op + 1] = (offset >> 8 & 0xFF) as U8
+			op += 2
+
+			if mlCode >= 15 {
+				var rem = mlCode - 15
+				for rem >= 255 {
+					dst[op] = 255 as U8
+					op += 1
+					rem -= 255
+				}
+				dst[op] = rem as U8
+				op += 1
+			}
+
+			ip += matchLen
+			anchor = ip
+			searchMatchNb = 64
+
+			if ip < mfLimit {
+				table[Lz4Hash4(ReadU32LEPtr(src, ip - 2))] = ip - 2
+			}
 		}
 
-		if refPos < 0 { break }
+		EmitLastLiteralsKernel(src, anchor, end, dst, dstCap, op)
+	}
+}
 
-		// Catch up backwards while both literal run and match can extend left.
-		for ip > anchor && refPos > start && src[ip - 1] == src[refPos - 1] {
-			ip -= 1
-			refPos -= 1
-		}
-
-		// Emit literals and match
-		let litLen = ip - anchor
-		let offset = ip - refPos
-
-		// Count match length beyond MIN_MATCH
-		var matchLen = LZ4_MIN_MATCH
-		for ip + matchLen < matchLimit && src[refPos + matchLen] == src[ip + matchLen] {
-			matchLen += 1
-		}
-
-		let mlCode = matchLen - LZ4_MIN_MATCH
-		let tokLit = if litLen >= 15 { 15 } else { litLen }
-		let tokMatch = if mlCode >= 15 { 15 } else { mlCode }
-		out.Push((tokLit << 4 | tokMatch) as U8)
-
-		if litLen >= 15 {
-			EmitLengthExtra(out, litLen - 15)
-		}
-
-		if ip > anchor {
-			out.AppendSlice(src[anchor..ip])
-		}
-
-		out.Push((offset & 0xFF) as U8)
-		out.Push((offset >> 8 & 0xFF) as U8)
-
-		if mlCode >= 15 {
-			EmitLengthExtra(out, mlCode - 15)
-		}
-
-		ip += matchLen
-		anchor = ip
-		searchMatchNb = 64
-
-		if ip < mfLimit {
-			table.Set(Lz4Hash4(ReadU32LE(src, ip - 2)), ip - 2)
-		}
+/// Compresses the byte range `[start..end)` of a read-only slice into a raw LZ4 block.
+fun CompressBlockRangeSlice(src: Slice[U8], start: I64, end: I64) -> List[U8] {
+	let srcLen = end - start
+	if srcLen <= 0 { return [] }
+	let bound = CompressBlockBound(srcLen)
+	var cap = if srcLen < 16384 { srcLen } else { 16384 }
+	if cap > bound {
+		cap = bound
 	}
 
-	EmitLastLiterals(src, anchor, end, out)
+	var out = List[U8].WithCapacity(cap)
+	unsafe out.SetLen(cap)
+	var table: Array[I64, LZ4_HASH_SIZE] = unsafe { mem.Uninit[Array[I64, 4096]]() }
+
+	fixed (src) {
+		unsafe {
+			let sp = src.AsPtr()
+			let tp = table.AsPtr()
+			var result: I64 = -1
+			fixed (out) {
+				unsafe {
+					result = CompressBlockKernel(sp, start, end, out.AsPtr(), cap, tp)
+				}
+			}
+			if result < 0 && cap < bound {
+				cap = bound
+				out = List[U8].WithCapacity(cap)
+				unsafe out.SetLen(cap)
+				fixed (out) {
+					unsafe {
+						result = CompressBlockKernel(sp, start, end, out.AsPtr(), cap, tp)
+					}
+				}
+			}
+			if result < 0 {
+				panic "lz4: internal compression bound exceeded"
+			}
+			unsafe out.SetLen(result)
+		}
+	}
 	out
 }
 
 /// Compresses `src` into a raw LZ4 block.
 pub fun CompressBlock(src: List[U8]) -> List[U8] {
-	CompressBlockRange(src, 0, src.Len())
+	CompressBlockRangeSlice(src.AsSlice(), 0, src.Len())
 }
 
 /// Compresses a read-only byte slice `src` into a raw LZ4 block.
 pub fun CompressBlockSlice(src: Slice[U8]) -> List[U8] {
-	CompressBlock(BytesFromSlice(src))
+	CompressBlockRangeSlice(src, 0, src.Len())
 }
 
-fun DecompressBlockInto(src: List[U8], start: I64, end: I64, out: List[U8], blockOutStart: I64, historyFloor: I64, maxBlockOutput: I64) -> Unit ! Lz4Error {
+const DECODE_ERR_EOF: I64 = -1
+const DECODE_ERR_TOO_LARGE: I64 = -2
+const DECODE_ERR_MALFORMED: I64 = -3
+const DECODE_ERR_INVALID_OFFSET: I64 = -4
+
+/// Validates a raw LZ4 block and returns its exact decompressed length, or a negative error code.
+@NoGC
+fun ScanBlockKernel(src: *U8, start: I64, end: I64, baseOutLen: I64, historyFloor: I64, maxBlockOutput: I64) -> I64 {
+	unsafe {
+		var ip = start
+		var produced: I64 = 0
+
+		for ip < end {
+			let token = src[ip] as I64
+			ip += 1
+
+			var litLen = token >> 4 & 0x0F
+			if litLen == 15 {
+				for true {
+					if ip >= end { return DECODE_ERR_EOF }
+					let extra = src[ip] as I64
+					ip += 1
+					if litLen > maxBlockOutput - produced - extra { return DECODE_ERR_TOO_LARGE }
+					litLen += extra
+					if extra != 255 { break }
+				}
+			}
+
+			if litLen > end - ip { return DECODE_ERR_EOF }
+			if litLen > maxBlockOutput - produced { return DECODE_ERR_TOO_LARGE }
+			produced += litLen
+			ip += litLen
+
+			if ip == end {
+				if token & 0x0F != 0 { return DECODE_ERR_MALFORMED }
+				break
+			}
+
+			if end - ip < 2 { return DECODE_ERR_EOF }
+			let offset = ReadU16LEPtr(src, ip) as I64
+			ip += 2
+
+			let availHistory = baseOutLen + produced - historyFloor
+			if offset == 0 || offset > availHistory { return DECODE_ERR_INVALID_OFFSET }
+
+			var matchLen = (token & 0x0F) + LZ4_MIN_MATCH
+			if token & 0x0F == 15 {
+				for true {
+					if ip >= end { return DECODE_ERR_EOF }
+					let extra = src[ip] as I64
+					ip += 1
+					if matchLen > maxBlockOutput - produced - extra { return DECODE_ERR_TOO_LARGE }
+					matchLen += extra
+					if extra != 255 { break }
+				}
+			}
+
+			if matchLen > maxBlockOutput - produced { return DECODE_ERR_TOO_LARGE }
+			produced += matchLen
+		}
+
+		produced
+	}
+}
+
+/// Writes a pre-validated raw LZ4 block into `dst` starting at absolute offset `baseOutLen`.
+@NoGC
+fun DecodeBlockWriteKernel(src: *U8, start: I64, end: I64, dst: *U8, baseOutLen: I64) {
+	unsafe {
+		var ip = start
+		var produced: I64 = 0
+
+		for ip < end {
+			let token = src[ip] as I64
+			ip += 1
+
+			var litLen = token >> 4 & 0x0F
+			if litLen == 15 {
+				for true {
+					let extra = src[ip] as I64
+					ip += 1
+					litLen += extra
+					if extra != 255 { break }
+				}
+			}
+
+			if litLen > 0 {
+				mem.Copy(dst + baseOutLen + produced, src + ip, litLen)
+				produced += litLen
+				ip += litLen
+			}
+
+			if ip == end { break }
+
+			let offset = ReadU16LEPtr(src, ip) as I64
+			ip += 2
+
+			var matchLen = (token & 0x0F) + LZ4_MIN_MATCH
+			if token & 0x0F == 15 {
+				for true {
+					let extra = src[ip] as I64
+					ip += 1
+					matchLen += extra
+					if extra != 255 { break }
+				}
+			}
+
+			let dstPos = baseOutLen + produced
+			let matchStart = dstPos - offset
+			if offset == 1 {
+				mem.Set(dst + dstPos, dst[matchStart], matchLen)
+			} else if offset >= matchLen {
+				mem.Copy(dst + dstPos, dst + matchStart, matchLen)
+			} else {
+				// Periodic overlapping copy using exponentially growing non-overlapping chunks.
+				let first = offset
+				mem.Copy(dst + dstPos, dst + matchStart, first)
+				var copied = first
+				for copied < matchLen {
+					let rem = matchLen - copied
+					let n = if copied < rem { copied } else { rem }
+					mem.Copy(dst + dstPos + copied, dst + matchStart, n)
+					copied += n
+				}
+			}
+			produced += matchLen
+		}
+	}
+}
+
+fun DecodeErrorFromCode(code: I64) -> Lz4Error {
+	if code == DECODE_ERR_TOO_LARGE {
+		return Lz4Error.New(.OutputTooLarge, "lz4: decompressed block exceeds maxOutputSize")
+	}
+	if code == DECODE_ERR_MALFORMED {
+		return Lz4Error.New(.MalformedBlock, "lz4: unexpected end of block before match offset")
+	}
+	if code == DECODE_ERR_INVALID_OFFSET {
+		return Lz4Error.New(.InvalidOffset, "lz4: invalid match offset")
+	}
+	Lz4Error.New(.UnexpectedEof, "lz4: truncated block")
+}
+
+/// Decompresses block bytes `[start..end)` from `src` into `out`, appending at `blockOutStart`.
+fun DecompressBlockIntoSlices(src: Slice[U8], start: I64, end: I64, out: List[U8], historyFloor: I64, maxBlockOutput: I64) -> Unit ! Lz4Error {
 	if maxBlockOutput < 0 {
 		return .Err(Lz4Error.New(.InvalidArgument, "lz4: negative maxOutputSize"))
 	}
-
-	var ip = start
-	for ip < end {
-		let token = src[ip] as I64
-		ip += 1
-
-		var litLen = token >> 4 & 0x0F
-		if litLen == 15 {
-			for true {
-				if ip >= end {
-					return .Err(Lz4Error.New(.UnexpectedEof, "lz4: truncated literal length"))
-				}
-				let extra = src[ip] as I64
-				ip += 1
-				let produced = out.Len() - blockOutStart
-				if litLen > maxBlockOutput - produced - extra {
-					return .Err(Lz4Error.New(.OutputTooLarge, "lz4: decompressed block exceeds maxOutputSize"))
-				}
-				litLen += extra
-				if extra != 255 { break }
-			}
-		}
-
-		if litLen > end - ip {
-			return .Err(Lz4Error.New(.UnexpectedEof, "lz4: truncated literals"))
-		}
-		if litLen > maxBlockOutput - (out.Len() - blockOutStart) {
-			return .Err(Lz4Error.New(.OutputTooLarge, "lz4: decompressed block exceeds maxOutputSize"))
-		}
-
-		if litLen > 0 {
-			out.AppendSlice(src[ip..ip + litLen])
-		}
-		ip += litLen
-
-		// Last sequence ends strictly after literals and must have match nibble == 0.
-		if ip == end {
-			if token & 0x0F != 0 {
-				return .Err(Lz4Error.New(.MalformedBlock, "lz4: unexpected end of block before match offset"))
-			}
-			break
-		}
-
-		if end - ip < 2 {
-			return .Err(Lz4Error.New(.UnexpectedEof, "lz4: truncated match offset"))
-		}
-		let offset = ReadU16LE(src, ip)
-		ip += 2
-
-		let availHistory = out.Len() - historyFloor
-		if offset == 0 || offset > availHistory {
-			return .Err(Lz4Error.New(.InvalidOffset, "lz4: invalid match offset"))
-		}
-
-		var matchLen = (token & 0x0F) + LZ4_MIN_MATCH
-		if token & 0x0F == 15 {
-			for true {
-				if ip >= end {
-					return .Err(Lz4Error.New(.UnexpectedEof, "lz4: truncated match length"))
-				}
-				let extra = src[ip] as I64
-				ip += 1
-				let produced = out.Len() - blockOutStart
-				if matchLen > maxBlockOutput - produced - extra {
-					return .Err(Lz4Error.New(.OutputTooLarge, "lz4: decompressed block exceeds maxOutputSize"))
-				}
-				matchLen += extra
-				if extra != 255 { break }
-			}
-		}
-
-		if matchLen > maxBlockOutput - (out.Len() - blockOutStart) {
-			return .Err(Lz4Error.New(.OutputTooLarge, "lz4: decompressed block exceeds maxOutputSize"))
-		}
-
-		let matchStart = out.Len() - offset
-		if offset >= matchLen {
-			// Non-overlapping match: bulk copy from already-produced history.
-			// Reserve first so AppendSlice cannot reallocate `out` while its source slice is live.
-			out.Reserve(matchLen)
-			out.AppendSlice(out[matchStart..matchStart + matchLen])
-		} else {
-			// Overlapping match (e.g. offset == 1 RLE) must copy byte-by-byte.
-			out.Reserve(matchLen)
-			var mi: I64 = 0
-			for mi < matchLen {
-				out.Push(out[matchStart + mi])
-				mi += 1
+	let baseOutLen = out.Len()
+	var produced: I64 = 0
+	fixed (src) {
+		unsafe {
+			if end > start {
+				produced = ScanBlockKernel(src.AsPtr(), start, end, baseOutLen, historyFloor, maxBlockOutput)
 			}
 		}
 	}
-
+	if produced < 0 { return .Err(DecodeErrorFromCode(produced)) }
+	if produced == 0 { return .Ok(.()) }
+	out.Reserve(produced)
+	unsafe out.SetLen(baseOutLen + produced)
+	fixed (src, out) {
+		unsafe {
+			DecodeBlockWriteKernel(src.AsPtr(), start, end, out.AsPtr(), baseOutLen)
+		}
+	}
 	.Ok(.())
+}
+
+/// Decompresses a raw LZ4 block slice `src` with an upper bound `maxOutputSize` on output bytes.
+fun DecompressBlockSlice(src: Slice[U8], maxOutputSize: I64) -> List[U8] ! Lz4Error {
+	if maxOutputSize < 0 {
+		return .Err(Lz4Error.New(.InvalidArgument, "lz4: negative maxOutputSize"))
+	}
+	let srcLen = src.Len()
+	var produced: I64 = 0
+	fixed (src) {
+		unsafe {
+			if srcLen > 0 {
+				produced = ScanBlockKernel(src.AsPtr(), 0, srcLen, 0, 0, maxOutputSize)
+			}
+		}
+	}
+	if produced < 0 { return .Err(DecodeErrorFromCode(produced)) }
+	let out = List[U8].WithCapacity(produced)
+	if produced == 0 { return .Ok(out) }
+	unsafe out.SetLen(produced)
+	fixed (src, out) {
+		unsafe {
+			DecodeBlockWriteKernel(src.AsPtr(), 0, srcLen, out.AsPtr(), 0)
+		}
+	}
+	.Ok(out)
 }
 
 /// Decompresses a raw LZ4 block `src` with an upper bound `maxOutputSize` on output bytes.
@@ -265,21 +443,5 @@ fun DecompressBlockInto(src: List[U8], start: I64, end: I64, out: List[U8], bloc
 /// Returns `Lz4Error` on truncated input, invalid offsets, malformed sequences,
 /// or if the output would exceed `maxOutputSize`.
 pub fun DecompressBlock(src: List[U8], maxOutputSize: I64) -> List[U8] ! Lz4Error {
-	let srcLen = src.Len()
-	let est = if srcLen > (9223372036854775807 - 64) / 4 { 9223372036854775807 } else { srcLen * 4 + 64 }
-	let cap = if maxOutputSize <= 0 {
-		0
-	} else if est < maxOutputSize {
-		est
-	} else {
-		maxOutputSize
-	}
-	let out = List[U8].WithCapacity(cap)
-	try DecompressBlockInto(src, 0, srcLen, out, 0, 0, maxOutputSize)
-	.Ok(out)
-}
-
-/// Decompresses a raw LZ4 block from a read-only byte slice `src`.
-pub fun DecompressBlockSlice(src: Slice[U8], maxOutputSize: I64) -> List[U8] ! Lz4Error {
-	DecompressBlock(BytesFromSlice(src), maxOutputSize)
+	DecompressBlockSlice(src.AsSlice(), maxOutputSize)
 }
