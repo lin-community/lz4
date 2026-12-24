@@ -8,6 +8,7 @@
 
 import core.bits as bits
 import core.mem as mem
+import core.simd as simd
 
 const LZ4_MIN_MATCH: I64 = 4
 const LZ4_LAST_LITERALS: I64 = 5
@@ -121,6 +122,17 @@ fun CompressBlockKernel(src: *U8, start: I64, end: I64, dst: *U8, dstCap: I64, t
 
 			var matchLen = LZ4_MIN_MATCH
 			var fast = true
+			for ip + matchLen + 16 <= matchLimit && fast {
+				let a = simd.U8x16.Load(src + refPos + matchLen)
+				let b = simd.U8x16.Load(src + ip + matchLen)
+				let eq = a.EqMask(b)
+				if eq == 0xFFFF as U32 {
+					matchLen += 16
+				} else {
+					matchLen += bits.TrailingZeros32(~eq & 0xFFFF as U32)
+					fast = false
+				}
+			}
 			for ip + matchLen + 8 <= matchLimit && fast {
 				let a = mem.ReadUnaligned[U64]((src + refPos + matchLen) as *U64)
 				let b = mem.ReadUnaligned[U64]((src + ip + matchLen) as *U64)
