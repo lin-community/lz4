@@ -524,6 +524,20 @@ fun TestFrameCorruptionAndTruncationErrors(t: ^testing.Test) {
 		.Err(e) => t.Assert(e.kind == .OutputTooLarge)
 	}
 
+	// Exact limit succeeds, one byte less fails, negative limit is rejected
+	match DecompressWithLimit(valid, src.Len()) {
+		.Ok(dec) => AssertBytesEqual(t, dec, src, "limit exact")
+		.Err(e) => t.Error(e.ToString())
+	}
+	match DecompressWithLimit(valid, src.Len() - 1) {
+		.Ok(_) => t.Error("expected OutputTooLarge for limit-1")
+		.Err(e) => t.Assert(e.kind == .OutputTooLarge)
+	}
+	match DecompressWithLimit(valid, -1) {
+		.Ok(_) => t.Error("expected InvalidArgument for negative limit")
+		.Err(e) => t.Assert(e.kind == .InvalidArgument)
+	}
+
 	// 10. Block size exceeding frame blockMaxSize (64KB = 65536, claim 65537)
 	let tooBigBlk: List[U8] = [0x04 as U8, 0x22 as U8, 0x4D as U8, 0x18 as U8, 0x60 as U8, 0x40 as U8]
 	let tooBigHc = (XxHash32Range(tooBigBlk, 4, 6, 0 as U32) >> 8 & 0xFF as U32) as U8
@@ -565,6 +579,14 @@ fun TestFrameCompressedBlockHeaderAndErrorFormatting(t: ^testing.Test) {
 		.Err(e) => t.Error(e.ToString())
 	}
 
+	// CompressBlockBound saturates instead of overflowing near I64.Max
+	t.Equal(CompressBlockBound(0), 0)
+	t.Equal(CompressBlockBound(-5), 0)
+	t.Equal(CompressBlockBound(1000), 1019)
+	t.Equal(CompressBlockBound(9223372036854775000), 9223372036854775807)
+	t.Assert(CompressBlockBound(9223372036854775807) > 0)
+	t.Equal(CompressBlockBound(9223372036854775807), 9223372036854775807)
+
 	// Error formatting & BlockMaxSize helpers
 	t.Equal(BlockMaxSize.Size64KB.Bytes(), 65536)
 	t.Equal(BlockMaxSize.Size256KB.Bytes(), 262144)
@@ -572,4 +594,249 @@ fun TestFrameCompressedBlockHeaderAndErrorFormatting(t: ^testing.Test) {
 	t.Equal(BlockMaxSize.Size4MB.Bytes(), 4194304)
 	t.Equal(Lz4Error.New(.InvalidMagic, "").ToString(), "invalid magic")
 	t.Equal(Lz4Error.New(.ChecksumMismatch, "bad crc").ToString(), "bad crc")
+}
+
+@Test
+fun TestBlockNonOverlappingMatchCopy(t: ^testing.Test) {
+	// 4 literals "abcd", match offset=4 length=4 (non-overlapping bulk copy), then 3 last literals.
+	let raw: List[U8] = [0x40 as U8, b'a', b'b', b'c', b'd', 0x04 as U8, 0x00 as U8, 0x30 as U8, b'X', b'Y', b'Z']
+	match DecompressBlock(raw, 64) {
+		.Ok(dec) => t.Equal(BytesToString(dec), "abcdabcdXYZ")
+		.Err(e) => t.Error(e.ToString())
+	}
+
+	// Exact output budget succeeds; one byte less is rejected before any extra output.
+	match DecompressBlock(raw, 11) {
+		.Ok(dec) => t.Equal(dec.Len(), 11)
+		.Err(e) => t.Error(e.ToString())
+	}
+	match DecompressBlock(raw, 10) {
+		.Ok(_) => t.Error("expected OutputTooLarge for limit 10")
+		.Err(e) => t.Assert(e.kind == .OutputTooLarge)
+	}
+}
+
+@Test
+fun TestFrameDeclaredContentSizeAndUncompressedBounds(t: ^testing.Test) {
+	// Frame declaring a 999-byte content size but containing only an EndMark.
+	let declared: List[U8] = []
+	WriteU32LE(declared, 0x184D2204 as U32)
+	let descStart = declared.Len()
+	declared.Push(0x68 as U8) // version 01, B.Indep=1, ContentSize=1, no checksum
+	declared.Push(0x40 as U8) // 64KB blocks
+	WriteU64LE(declared, 999 as U64)
+	let hc = (XxHash32Range(declared, descStart, declared.Len(), 0 as U32) >> 8 & 0xFF as U32) as U8
+	declared.Push(hc)
+	WriteU32LE(declared, 0 as U32)
+
+	// Declared size beyond the limit is rejected early with OutputTooLarge.
+	match DecompressWithLimit(declared, 100) {
+		.Ok(_) => t.Error("expected OutputTooLarge for declared size 999 > limit 100")
+		.Err(e) => t.Assert(e.kind == .OutputTooLarge)
+	}
+	// Default Decompress keeps its previous ContentSizeMismatch behavior for small bodies.
+	match Decompress(declared) {
+		.Ok(_) => t.Error("expected ContentSizeMismatch")
+		.Err(e) => t.Assert(e.kind == .ContentSizeMismatch)
+	}
+
+	// Declared U64 content size above I64.Max is rejected even by default Decompress.
+	let hugeDeclared: List[U8] = []
+	WriteU32LE(hugeDeclared, 0x184D2204 as U32)
+	let hugeDescStart = hugeDeclared.Len()
+	hugeDeclared.Push(0x68 as U8)
+	hugeDeclared.Push(0x40 as U8)
+	WriteU64LE(hugeDeclared, 0xFFFFFFFFFFFFFFFF as U64)
+	let hugeHc = (XxHash32Range(hugeDeclared, hugeDescStart, hugeDeclared.Len(), 0 as U32) >> 8 & 0xFF as U32) as U8
+	hugeDeclared.Push(hugeHc)
+	WriteU32LE(hugeDeclared, 0 as U32)
+	match Decompress(hugeDeclared) {
+		.Ok(_) => t.Error("expected OutputTooLarge for declared U64-max content size")
+		.Err(e) => t.Assert(e.kind == .OutputTooLarge)
+	}
+
+	// Uncompressed block frame with declared ContentSize=5 and payload "hello".
+	let hello: List[U8] = []
+	WriteU32LE(hello, 0x184D2204 as U32)
+	let helloDescStart = hello.Len()
+	hello.Push(0x68 as U8)
+	hello.Push(0x40 as U8)
+	WriteU64LE(hello, 5 as U64)
+	let helloHc = (XxHash32Range(hello, helloDescStart, hello.Len(), 0 as U32) >> 8 & 0xFF as U32) as U8
+	hello.Push(helloHc)
+	WriteU32LE(hello, 5 as U32 | 0x80000000 as U32)
+	for b in BytesFromString("hello") {
+		hello.Push(b)
+	}
+	WriteU32LE(hello, 0 as U32)
+
+	match DecompressWithLimit(hello, 5) {
+		.Ok(dec) => t.Equal(BytesToString(dec), "hello")
+		.Err(e) => t.Error(e.ToString())
+	}
+	match DecompressWithLimit(hello, 4) {
+		.Ok(_) => t.Error("expected OutputTooLarge for limit 4")
+		.Err(e) => t.Assert(e.kind == .OutputTooLarge)
+	}
+
+	// Same uncompressed block without a declared ContentSize field: block budget enforcement.
+	let noDeclared: List[U8] = []
+	WriteU32LE(noDeclared, 0x184D2204 as U32)
+	let noDeclaredDescStart = noDeclared.Len()
+	noDeclared.Push(0x60 as U8)
+	noDeclared.Push(0x40 as U8)
+	let noDeclaredHc = (XxHash32Range(noDeclared, noDeclaredDescStart, noDeclared.Len(), 0 as U32) >> 8 & 0xFF as U32) as U8
+	noDeclared.Push(noDeclaredHc)
+	WriteU32LE(noDeclared, 5 as U32 | 0x80000000 as U32)
+	for b in BytesFromString("hello") {
+		noDeclared.Push(b)
+	}
+	WriteU32LE(noDeclared, 0 as U32)
+	match DecompressWithLimit(noDeclared, 4) {
+		.Ok(_) => t.Error("expected OutputTooLarge for uncompressed block over budget")
+		.Err(e) => t.Assert(e.kind == .OutputTooLarge)
+	}
+	match DecompressWithLimit(noDeclared, 5) {
+		.Ok(dec) => t.Equal(BytesToString(dec), "hello")
+		.Err(e) => t.Error(e.ToString())
+	}
+}
+
+fun MakeUncompressedFrameWithContentSize(payload: List[U8], declaredSize: U64) -> List[U8] {
+	let out: List[U8] = []
+	WriteU32LE(out, 0x184D2204 as U32)
+	let descStart = out.Len()
+	out.Push(0x68 as U8) // version 01, B.Indep=1, ContentSize=1, no checksum
+	out.Push(0x40 as U8) // 64KB blocks
+	WriteU64LE(out, declaredSize)
+	let hc = (XxHash32Range(out, descStart, out.Len(), 0 as U32) >> 8 & 0xFF as U32) as U8
+	out.Push(hc)
+	if payload.Len() > 0 {
+		WriteU32LE(out, payload.Len() as U32 | 0x80000000 as U32)
+		out.AppendSlice(payload[0..payload.Len()])
+	}
+	WriteU32LE(out, 0 as U32)
+	out
+}
+
+@Test
+fun TestBlockSelfAppendReserveNearCapacity(t: ^testing.Test) {
+	// 32 literals, then 15 non-overlapping matches (offset=32, matchLen=32).
+	// Output grows to 512 bytes while the initial WithCapacity estimate is 440 bytes,
+	// forcing `out` to reallocate during a self-append copy.
+	let prefix = BytesFromString("ABCDEFGHIJKLMNOPQRSTUVWXYZ012345")
+	let raw: List[U8] = [0xFF as U8, 17 as U8]
+	for b in prefix {
+		raw.Push(b)
+	}
+	raw.Push(0x20 as U8)
+	raw.Push(0x00 as U8)
+	raw.Push(13 as U8)
+	var m: I64 = 0
+	for m < 14 {
+		raw.Push(0x0F as U8)
+		raw.Push(0x20 as U8)
+		raw.Push(0x00 as U8)
+		raw.Push(13 as U8)
+		m += 1
+	}
+	raw.Push(0x00 as U8)
+
+	match DecompressBlock(raw, 1024) {
+		.Ok(dec) => {
+			t.Equal(dec.Len(), 512)
+			var i: I64 = 0
+			for i < dec.Len() {
+				if dec[i] != prefix[i % 32] {
+					t.Error("byte mismatch at index ${i}")
+					return
+				}
+				i += 1
+			}
+		}
+		.Err(e) => t.Error(e.ToString())
+	}
+}
+
+@Test
+fun TestFrameMultiFrameCumulativeContentSizeBudget(t: ^testing.Test) {
+	let f1 = MakeUncompressedFrameWithContentSize(BytesFromString("abc"), 3 as U64)
+	let f2 = MakeUncompressedFrameWithContentSize(BytesFromString("de"), 2 as U64)
+	let combined: List[U8] = []
+	combined.AppendSlice(f1[0..f1.Len()])
+	combined.AppendSlice(f2[0..f2.Len()])
+
+	// Exact cumulative budget succeeds.
+	match DecompressWithLimit(combined, 5) {
+		.Ok(dec) => t.Equal(BytesToString(dec), "abcde")
+		.Err(e) => t.Error(e.ToString())
+	}
+	// One byte below cumulative declared total is rejected.
+	match DecompressWithLimit(combined, 4) {
+		.Ok(_) => t.Error("expected OutputTooLarge for cumulative limit 4")
+		.Err(e) => t.Assert(e.kind == .OutputTooLarge)
+	}
+	// Second frame declares 2 bytes, but only 1 remains after first frame (3 bytes).
+	// Precheck must catch it as OutputTooLarge before decoding blocks.
+	let fEmptyDeclared = MakeUncompressedFrameWithContentSize(BytesFromString(""), 2 as U64)
+	let combinedEarly: List[U8] = []
+	combinedEarly.AppendSlice(f1[0..f1.Len()])
+	combinedEarly.AppendSlice(fEmptyDeclared[0..fEmptyDeclared.Len()])
+	match DecompressWithLimit(combinedEarly, 4) {
+		.Ok(_) => t.Error("expected OutputTooLarge for declared size over remaining budget")
+		.Err(e) => t.Assert(e.kind == .OutputTooLarge)
+	}
+	// Declared content size of 0 in a trailing frame at an exactly full budget is valid.
+	let fZero = MakeUncompressedFrameWithContentSize(BytesFromString(""), 0 as U64)
+	let combinedFull: List[U8] = []
+	combinedFull.AppendSlice(f1[0..f1.Len()])
+	combinedFull.AppendSlice(fZero[0..fZero.Len()])
+	match DecompressWithLimit(combinedFull, 3) {
+		.Ok(dec) => t.Equal(BytesToString(dec), "abc")
+		.Err(e) => t.Error(e.ToString())
+	}
+}
+
+@Test
+fun TestSliceEntryPointsPeriodicOverlapAndEmptyBoundaries(t: ^testing.Test) {
+	// Empty slice boundaries must not call AsPtr on zero-length storage.
+	t.Equal(XxHash32Slice(b"", 0 as U32), 0x02CC5D05 as U32)
+	t.Equal(XxHash32Slice(b"", 0x9E3779B1 as U32), 0x36B78AE7 as U32)
+
+	let emptyBlock = CompressBlockSlice(b"")
+	t.Equal(emptyBlock.Len(), 0)
+	match DecompressBlockSlice(b"", 0) {
+		.Ok(dec) => t.Equal(dec.Len(), 0)
+		.Err(e) => t.Error(e.ToString())
+	}
+	match DecompressBlockSlice(b"", -1) {
+		.Ok(_) => t.Error("expected InvalidArgument")
+		.Err(e) => t.Assert(e.kind == .InvalidArgument)
+	}
+
+	let emptyFrame = CompressSlice(b"")
+	match DecompressSlice(emptyFrame.AsSlice()) {
+		.Ok(dec) => t.Equal(dec.Len(), 0)
+		.Err(e) => t.Error(e.ToString())
+	}
+	match DecompressSlice(b"") {
+		.Ok(_) => t.Error("expected UnexpectedEof for empty frame slice")
+		.Err(e) => t.Assert(e.kind == .UnexpectedEof)
+	}
+
+	// Periodic patterns with offsets > 4 exercise the exponentially growing overlap copy path.
+	let patterns: List[Slice[U8]] = [b"ABCDEFG", b"0123456789ABC"]
+	for pattern in patterns {
+		let src = MakeRepeated(pattern, 4096)
+		let block = CompressBlockSlice(src.AsSlice())
+		match DecompressBlockSlice(block.AsSlice(), src.Len()) {
+			.Ok(dec) => AssertBytesEqual(t, dec, src, "periodic slice roundtrip")
+			.Err(e) => t.Error(e.ToString())
+		}
+		let frame = CompressSlice(src.AsSlice())
+		match DecompressSlice(frame.AsSlice()) {
+			.Ok(dec) => AssertBytesEqual(t, dec, src, "periodic frame slice roundtrip")
+			.Err(e) => t.Error(e.ToString())
+		}
+	}
 }

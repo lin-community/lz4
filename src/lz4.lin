@@ -60,45 +60,55 @@ def Lz4Error: ToString {
 
 /// Copies all bytes from a read-only `Slice[U8]` into a newly allocated `List[U8]`.
 pub fun BytesFromSlice(data: Slice[U8]) -> List[U8] {
-	let out: List[U8] = []
 	let n = data.Len()
-	var i: I64 = 0
-	for i < n {
-		out.Push(data[i])
-		i += 1
+	let out = List[U8].WithCapacity(n)
+	if n > 0 {
+		out.AppendSlice(data)
 	}
 	out
 }
 
 /// Copies the raw UTF-8 bytes of `s` into a newly allocated `List[U8]`.
 pub fun BytesFromString(s: String) -> List[U8] {
-	let out: List[U8] = []
 	let n = s.Len()
-	var i: I64 = 0
-	for i < n {
-		out.Push(s.ByteAt(i))
-		i += 1
+	let out = List[U8].WithCapacity(n)
+	if n > 0 {
+		out.AppendSlice(s.Bytes())
 	}
 	out
 }
 
 /// Converts raw bytes in `data` into a `String` without UTF-8 validation.
 pub fun BytesToString(data: List[U8]) -> String {
-	let sb = StringBuilder.New()
-	let n = data.Len()
-	var i: I64 = 0
-	for i < n {
-		sb.AppendByte(data[i])
-		i += 1
+	String.FromBytes(data)
+}
+
+/// Reads a little-endian `U16` from raw pointer `p` at byte offset `off` (`@NoGC`).
+@NoGC
+@Inline
+fun ReadU16LEPtr(p: *U8, off: I64) -> I64 {
+	unsafe {
+		p[off] as I64 | p[off + 1] as I64 << 8
 	}
-	sb.Build()
 }
 
-fun ReadU16LE(data: List[U8], off: I64) -> I64 {
-	data[off] as I64 | data[off + 1] as I64 << 8
+/// Reads a little-endian `U32` from raw pointer `p` at byte offset `off` (`@NoGC`).
+@NoGC
+@Inline
+fun ReadU32LEPtr(p: *U8, off: I64) -> U32 {
+	unsafe {
+		let b0 = p[off] as U32
+		let b1 = p[off + 1] as U32
+		let b2 = p[off + 2] as U32
+		let b3 = p[off + 3] as U32
+		b0 | b1 << 8 | b2 << 16 | b3 << 24
+	}
 }
 
-fun ReadU32LE(data: List[U8], off: I64) -> U32 {
+/// Reads a little-endian `U32` from slice `data` at byte offset `off`.
+@NoGC
+@Inline
+fun ReadU32LESlice(data: Slice[U8], off: I64) -> U32 {
 	let b0 = data[off] as U32
 	let b1 = data[off + 1] as U32
 	let b2 = data[off + 2] as U32
@@ -106,10 +116,17 @@ fun ReadU32LE(data: List[U8], off: I64) -> U32 {
 	b0 | b1 << 8 | b2 << 16 | b3 << 24
 }
 
-fun ReadU64LE(data: List[U8], off: I64) -> U64 {
-	let lo = ReadU32LE(data, off) as U64
-	let hi = ReadU32LE(data, off + 4) as U64
+/// Reads a little-endian `U64` from slice `data` at byte offset `off`.
+@NoGC
+@Inline
+fun ReadU64LESlice(data: Slice[U8], off: I64) -> U64 {
+	let lo = ReadU32LESlice(data, off) as U64
+	let hi = ReadU32LESlice(data, off + 4) as U64
 	lo | hi << 32
+}
+
+fun ReadU32LE(data: List[U8], off: I64) -> U32 {
+	ReadU32LESlice(data.AsSlice(), off)
 }
 
 fun WriteU32LE(out: List[U8], val: U32) {
@@ -122,4 +139,12 @@ fun WriteU32LE(out: List[U8], val: U32) {
 fun WriteU64LE(out: List[U8], val: U64) {
 	WriteU32LE(out, (val & 0xFFFFFFFF as U64) as U32)
 	WriteU32LE(out, (val >> 32 & 0xFFFFFFFF as U64) as U32)
+}
+
+/// Overwrites 4 bytes at `off` in `out` with little-endian `val`.
+fun SetU32LEAt(out: List[U8], off: I64, val: U32) {
+	out.Set(off, (val & 0xFF as U32) as U8)
+	out.Set(off + 1, (val >> 8 & 0xFF as U32) as U8)
+	out.Set(off + 2, (val >> 16 & 0xFF as U32) as U8)
+	out.Set(off + 3, (val >> 24 & 0xFF as U32) as U8)
 }

@@ -19,8 +19,10 @@ Pure-Lin, zero-dependency LZ4 block and frame compression library with built-in 
   - Automatic uncompressed block fallback (`0x80000000` flag) for incompressible chunks
   - Optional per-block checksums, content size, and default content checksum
   - Independent and linked (dependent) blocks, concatenated frames, and skippable frames (`0x184D2A50..0x184D2A5F`)
+  - **Untrusted input**: `Decompress` uses `I64.Max` as its output limit (unbounded expansion); use `DecompressWithLimit(src, maxBytes)` when decoding untrusted frames.
 - **Pure-Lin xxHash32**: `XxHash32`, `XxHash32Slice`, `XxHash32String`, and streaming `XxHash32Hasher`.
 - **Zero external dependencies**: Pure Lin standard library only.
+- **Zero-copy hot paths**: `@NoGC` block compress/decompress and xxHash32 kernels operate directly on raw bytes; `*Slice` entry points avoid `List`/`String` intermediate copies, frame compression writes blocks directly into the output buffer, and the block hash table lives on the stack (`.rodata`-free, no per-call heap table allocation).
 
 ### Quick Start
 
@@ -52,6 +54,8 @@ fun Example() {
 lin fmt --check .
 lin check --deny-warnings .
 lin test --no-cache -v .
+lin test --no-cache --race .
+lin bench . --samples 5 --time 200ms
 ```
 
 ---
@@ -67,8 +71,10 @@ lin test --no-cache -v .
   - 不可压缩数据自动回退为未压缩块（`0x80000000` 标志位）
   - 可选块级校验和、原始内容长度字段及默认内容校验和
   - 独立块与依赖块解码、多帧拼接与 Skippable Frame（`0x184D2A50..0x184D2A5F`）
+  - **不可信输入**：`Decompress` 默认输出上限为 `I64.Max`（可无限膨胀）；解码不可信帧时请使用 `DecompressWithLimit(src, maxBytes)`。
 - **纯 Lin xxHash32**：提供 `XxHash32`、`XxHash32Slice`、`XxHash32String` 与流式 `XxHash32Hasher`。
 - **零外部依赖**：纯 Lin 实现，无需任何 C 库或第三方依赖。
+- **零拷贝热路径**：块压缩/解压与 xxHash32 内核均标注 `@NoGC` 并直接操作原始字节指针；`*Slice` 入口避免 `List`/`String` 中转拷贝，帧压缩将块直接写入输出缓冲，块哈希表位于栈上（每次调用不分配堆表）。
 
 ### 快速示例
 
@@ -100,6 +106,8 @@ fun Example() {
 lin fmt --check .
 lin check --deny-warnings .
 lin test --no-cache -v .
+lin test --no-cache --race .
+lin bench . --samples 5 --time 200ms
 ```
 
 ## License

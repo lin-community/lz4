@@ -1,0 +1,105 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun BenchPattern(n: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(n)
+	let pattern = b"lin-lz4-benchmark-pattern-0123456789-"
+	let pLen = pattern.Len()
+	var i: I64 = 0
+	for i < n {
+		out.Push(pattern[i % pLen])
+		i += 1
+	}
+	out
+}
+
+fun BenchPseudoRandom(n: I64, seed: U32) -> List[U8] {
+	let out = List[U8].WithCapacity(n)
+	var state = seed
+	var i: I64 = 0
+	for i < n {
+		state = state ^ state << 13
+		state = state ^ state >> 17
+		state = state ^ state << 5
+		out.Push((state & 0xFF as U32) as U8)
+		i += 1
+	}
+	out
+}
+
+@Bench
+fun BenchXxHash32_64KB(b: ^testing.Bench) {
+	let data = BenchPattern(65536)
+	b.SetBytes(65536)
+	b.Iter(() => { b.Keep(XxHash32(data, 0 as U32)) })
+}
+
+@Bench
+fun BenchXxHash32Slice_64KB(b: ^testing.Bench) {
+	let data = BenchPattern(65536)
+	b.SetBytes(65536)
+	b.Iter(() => { b.Keep(XxHash32Slice(data.AsSlice(), 0 as U32)) })
+}
+
+@Bench
+fun BenchXxHash32Hasher_64KB(b: ^testing.Bench) {
+	let data = BenchPattern(65536)
+	b.SetBytes(65536)
+	b.Iter(() => {
+		var h = XxHash32Hasher.New(0 as U32)
+		h.Update(data)
+		b.Keep(h.Digest())
+	})
+}
+
+@Bench
+fun BenchCompressBlock_64KB(b: ^testing.Bench) {
+	let data = BenchPattern(65536)
+	b.SetBytes(65536)
+	b.Iter(() => { b.Keep(CompressBlock(data)) })
+}
+
+@Bench
+fun BenchCompressBlockIncompressible_64KB(b: ^testing.Bench) {
+	let data = BenchPseudoRandom(65536, 0xCAFEBABE as U32)
+	b.SetBytes(65536)
+	b.Iter(() => { b.Keep(CompressBlock(data)) })
+}
+
+@Bench
+fun BenchDecompressBlock_64KB(b: ^testing.Bench) {
+	let data = BenchPattern(65536)
+	let comp = CompressBlock(data)
+	b.SetBytes(65536)
+	b.Iter(() => { b.Keep(DecompressBlock(comp, 65536)) })
+}
+
+@Bench
+fun BenchDecompressBlockRle_64KB(b: ^testing.Bench) {
+	let data = BenchPattern(1)
+	let rle = List[U8].WithCapacity(65536)
+	var i: I64 = 0
+	for i < 65536 {
+		rle.Push(data[0])
+		i += 1
+	}
+	let comp = CompressBlock(rle)
+	b.SetBytes(65536)
+	b.Iter(() => { b.Keep(DecompressBlock(comp, 65536)) })
+}
+
+@Bench
+fun BenchCompressFrame_64KB(b: ^testing.Bench) {
+	let data = BenchPattern(65536)
+	b.SetBytes(65536)
+	b.Iter(() => { b.Keep(Compress(data)) })
+}
+
+@Bench
+fun BenchDecompressFrame_64KB(b: ^testing.Bench) {
+	let data = BenchPattern(65536)
+	let frame = Compress(data)
+	b.SetBytes(65536)
+	b.Iter(() => { b.Keep(Decompress(frame)) })
+}
