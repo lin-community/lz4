@@ -32,6 +32,7 @@ fun XxhAvalanche(h: U32) -> U32 {
 /// Zero-allocation `@NoGC` xxHash32 kernel over a raw byte pointer and length.
 @NoGC
 fun XxHash32Kernel(p: *U8, length: I64, seed: U32) -> U32 {
+	// SAFETY: caller pins p with at least length readable bytes; all loops stay within 0..length.
 	unsafe {
 		var off: I64 = 0
 		var h32: U32 = 0 as U32
@@ -76,6 +77,7 @@ fun XxHash32SliceRange(data: Slice[U8], start: I64, end: I64, seed: U32) -> U32 
 	let length = end - start
 	if length <= 0 { return XxhAvalanche(seed + XXH_PRIME32_5) }
 	fixed (data) {
+		// SAFETY: data is pinned by fixed and start..end is validated within data bounds.
 		unsafe {
 			XxHash32Kernel(data.AsPtr() + start, length, seed)
 		}
@@ -111,6 +113,7 @@ struct XxhLanes {
 /// Zero-allocation `@NoGC` kernel updating the four xxHash32 accumulators over whole 16-byte blocks.
 @NoGC
 fun XxhUpdateLanesKernel(p: *U8, start: I64, end: I64, state: XxhLanes) -> XxhLanes {
+	// SAFETY: caller pins p covering start..end with end - start a multiple of 16 bytes.
 	unsafe {
 		var v1 = state.v1
 		var v2 = state.v2
@@ -202,6 +205,7 @@ def XxHash32Hasher {
 		if p + 16 <= n {
 			let end16 = p + (n - p) / 16 * 16
 			fixed (data) {
+				// SAFETY: data is pinned by fixed and p..end16 lies within 0..n as a multiple of 16 bytes.
 				unsafe {
 					let lanes = XxhUpdateLanesKernel(data.AsPtr(), p, end16, XxhLanes{
 						v1: self.v1

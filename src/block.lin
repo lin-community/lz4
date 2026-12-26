@@ -38,6 +38,7 @@ fun Lz4Hash4(val: U32) -> I64 {
 /// Emits the final literal run into a raw output buffer; returns `-1` if `dstCap` is exceeded.
 @NoGC
 fun EmitLastLiteralsKernel(src: *U8, anchor: I64, end: I64, dst: *U8, dstCap: I64, opIn: I64) -> I64 {
+	// SAFETY: caller pins src and dst; bounds checks keep all literal reads in anchor..end and writes in 0..dstCap.
 	unsafe {
 		let litLen = end - anchor
 		if litLen <= 0 { return opIn }
@@ -71,6 +72,7 @@ fun EmitLastLiteralsKernel(src: *U8, anchor: I64, end: I64, dst: *U8, dstCap: I6
 /// or `-1` when the output would exceed `dstCap`.
 @NoGC
 fun CompressBlockKernel(src: *U8, start: I64, end: I64, dst: *U8, dstCap: I64, table: *I64) -> I64 {
+	// SAFETY: caller pins src (start..end), dst (0..dstCap), and hash table (LZ4_HASH_SIZE entries); all offsets are bounds-checked.
 	unsafe {
 		let srcLen = end - start
 		mem.Set(table as *U8, 0xFF as U8, LZ4_HASH_SIZE * 8)
@@ -213,15 +215,19 @@ fun CompressBlockRangeSlice(src: Slice[U8], start: I64, end: I64) -> List[U8] {
 	}
 
 	var out = List[U8].WithCapacity(cap)
+	// SAFETY: WithCapacity(cap) reserves backing storage; CompressBlockKernel writes 0..result before SetLen(result).
 	unsafe out.SetLen(cap)
+	// SAFETY: POD hash table initialized to zero before lookup inside CompressBlockKernel.
 	var table: Array[I64, LZ4_HASH_SIZE] = unsafe { mem.Uninit[Array[I64, 4096]]() }
 
 	fixed (src) {
+		// SAFETY: src is pinned by fixed and table lives on the stack for the duration of compression.
 		unsafe {
 			let sp = src.AsPtr()
 			let tp = table.AsPtr()
 			var result: I64 = -1
 			fixed (out) {
+				// SAFETY: out is pinned by fixed with capacity cap.
 				unsafe {
 					result = CompressBlockKernel(sp, start, end, out.AsPtr(), cap, tp)
 				}
@@ -229,8 +235,10 @@ fun CompressBlockRangeSlice(src: Slice[U8], start: I64, end: I64) -> List[U8] {
 			if result < 0 && cap < bound {
 				cap = bound
 				out = List[U8].WithCapacity(cap)
+				// SAFETY: WithCapacity(bound) reserves backing storage before retry compression.
 				unsafe out.SetLen(cap)
 				fixed (out) {
+					// SAFETY: out is pinned by fixed with capacity cap.
 					unsafe {
 						result = CompressBlockKernel(sp, start, end, out.AsPtr(), cap, tp)
 					}
@@ -239,6 +247,7 @@ fun CompressBlockRangeSlice(src: Slice[U8], start: I64, end: I64) -> List[U8] {
 			if result < 0 {
 				panic "lz4: internal compression bound exceeded"
 			}
+			// SAFETY: result is validated in 0..cap and every byte in 0..result was written by CompressBlockKernel.
 			unsafe out.SetLen(result)
 		}
 	}
@@ -263,6 +272,7 @@ const DECODE_ERR_INVALID_OFFSET: I64 = -4
 /// Validates a raw LZ4 block and returns its exact decompressed length, or a negative error code.
 @NoGC
 fun ScanBlockKernel(src: *U8, start: I64, end: I64, baseOutLen: I64, historyFloor: I64, maxBlockOutput: I64) -> I64 {
+	// SAFETY: caller pins src covering start..end; every read checks ip against end before dereference.
 	unsafe {
 		var ip = start
 		var produced: I64 = 0
@@ -323,6 +333,7 @@ fun ScanBlockKernel(src: *U8, start: I64, end: I64, baseOutLen: I64, historyFloo
 /// Writes a pre-validated raw LZ4 block into `dst` starting at absolute offset `baseOutLen`.
 @NoGC
 fun DecodeBlockWriteKernel(src: *U8, start: I64, end: I64, dst: *U8, baseOutLen: I64) {
+	// SAFETY: ScanBlockKernel already validated block lengths and match offsets against src (start..end) and dst capacity.
 	unsafe {
 		var ip = start
 		var produced: I64 = 0
@@ -406,6 +417,7 @@ fun DecompressBlockIntoSlices(src: Slice[U8], start: I64, end: I64, out: List[U8
 	let baseOutLen = out.Len()
 	var produced: I64 = 0
 	fixed (src) {
+		// SAFETY: src is pinned by fixed and ScanBlockKernel validates bounds within start..end.
 		unsafe {
 			if end > start {
 				produced = ScanBlockKernel(src.AsPtr(), start, end, baseOutLen, historyFloor, maxBlockOutput)
@@ -415,8 +427,10 @@ fun DecompressBlockIntoSlices(src: Slice[U8], start: I64, end: I64, out: List[U8
 	if produced < 0 { return .Err(DecodeErrorFromCode(produced)) }
 	if produced == 0 { return .Ok(.()) }
 	out.Reserve(produced)
+	// SAFETY: Reserve(produced) guarantees capacity, and DecodeBlockWriteKernel writes all produced bytes before read.
 	unsafe out.SetLen(baseOutLen + produced)
 	fixed (src, out) {
+		// SAFETY: src and out are pinned by fixed and produced bytes were validated by ScanBlockKernel.
 		unsafe {
 			DecodeBlockWriteKernel(src.AsPtr(), start, end, out.AsPtr(), baseOutLen)
 		}
@@ -432,6 +446,7 @@ fun DecompressBlockSlice(src: Slice[U8], maxOutputSize: I64) -> List[U8] ! Lz4Er
 	let srcLen = src.Len()
 	var produced: I64 = 0
 	fixed (src) {
+		// SAFETY: src is pinned by fixed and ScanBlockKernel validates bounds within 0..srcLen.
 		unsafe {
 			if srcLen > 0 {
 				produced = ScanBlockKernel(src.AsPtr(), 0, srcLen, 0, 0, maxOutputSize)
@@ -441,8 +456,10 @@ fun DecompressBlockSlice(src: Slice[U8], maxOutputSize: I64) -> List[U8] ! Lz4Er
 	if produced < 0 { return .Err(DecodeErrorFromCode(produced)) }
 	let out = List[U8].WithCapacity(produced)
 	if produced == 0 { return .Ok(out) }
+	// SAFETY: WithCapacity(produced) guarantees capacity, and DecodeBlockWriteKernel writes every byte in 0..produced.
 	unsafe out.SetLen(produced)
 	fixed (src, out) {
+		// SAFETY: src and out are pinned by fixed and produced bytes were validated by ScanBlockKernel.
 		unsafe {
 			DecodeBlockWriteKernel(src.AsPtr(), 0, srcLen, out.AsPtr(), 0)
 		}

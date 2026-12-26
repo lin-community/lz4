@@ -72,6 +72,7 @@ def FrameOptions {
 fun AppendFrameBlock(out: List[U8], sp: *U8, tp: *I64, pos: I64, chunkLen: I64, blockChecksum: Bool) {
 	let headerPos = out.Len()
 	out.Reserve(4)
+	// SAFETY: Reserve(4) guarantees capacity for the 4-byte block size header overwritten before return.
 	unsafe out.SetLen(headerPos + 4)
 	let payloadPos = headerPos + 4
 
@@ -88,8 +89,10 @@ fun AppendFrameBlock(out: List[U8], sp: *U8, tp: *I64, pos: I64, chunkLen: I64, 
 	var result: I64 = -1
 	var storedCompressed = false
 	for true {
+		// SAFETY: out has at least payloadPos + attemptCap capacity reserved before CompressBlockKernel writes.
 		unsafe out.SetLen(payloadPos + attemptCap)
 		fixed (out) {
+			// SAFETY: out is pinned by fixed; CompressBlockKernel stays within payloadPos..payloadPos+attemptCap.
 			unsafe {
 				result = CompressBlockKernel(sp, pos, pos + chunkLen, out.AsPtr() + payloadPos, attemptCap, tp)
 			}
@@ -99,12 +102,14 @@ fun AppendFrameBlock(out: List[U8], sp: *U8, tp: *I64, pos: I64, chunkLen: I64, 
 			break
 		}
 		if attemptCap >= chunkLen { break }
+		// SAFETY: shrinking back to payloadPos (<= current length) before reserving larger capacity.
 		unsafe out.SetLen(payloadPos)
 		out.Reserve(chunkLen)
 		attemptCap = chunkLen
 	}
 
 	if storedCompressed {
+		// SAFETY: result is validated in 0..attemptCap and all bytes in payloadPos..payloadPos+result were written.
 		unsafe out.SetLen(payloadPos + result)
 		SetU32LEAt(out, headerPos, result as U32)
 		if blockChecksum {
@@ -114,11 +119,14 @@ fun AppendFrameBlock(out: List[U8], sp: *U8, tp: *I64, pos: I64, chunkLen: I64, 
 		return
 	}
 
+	// SAFETY: shrinking back to payloadPos (<= current length) to write the uncompressed block fallback.
 	unsafe out.SetLen(payloadPos)
 	SetU32LEAt(out, headerPos, chunkLen as U32 | LZ4_BLOCK_UNCOMPRESSED_FLAG)
 	out.Reserve(chunkLen)
+	// SAFETY: Reserve(chunkLen) guarantees capacity, and mem.Copy immediately fills payloadPos..payloadPos+chunkLen.
 	unsafe out.SetLen(payloadPos + chunkLen)
 	fixed (out) {
+		// SAFETY: out is pinned by fixed and sp+pos has at least chunkLen readable bytes.
 		unsafe {
 			mem.Copy(out.AsPtr() + payloadPos, sp + pos, chunkLen)
 		}
@@ -170,8 +178,10 @@ fun CompressWithOptionsSlice(src: Slice[U8], opts: FrameOptions) -> List[U8] {
 
 	// 3. Data Blocks (compressed directly into `out` with a reusable stack hash table)
 	if totalLen > 0 {
+		// SAFETY: POD hash table cleared/initialized before lookup inside CompressBlockKernel.
 		var table: Array[I64, LZ4_HASH_SIZE] = unsafe { mem.Uninit[Array[I64, 4096]]() }
 		fixed (src) {
+			// SAFETY: src is pinned by fixed and table lives on the stack for all AppendFrameBlock calls.
 			unsafe {
 				let sp = src.AsPtr()
 				let tp = table.AsPtr()

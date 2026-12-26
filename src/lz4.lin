@@ -87,6 +87,7 @@ pub fun BytesToString(data: List[U8]) -> String {
 @NoGC
 @Inline
 fun ReadU16LEPtr(p: *U8, off: I64) -> I64 {
+	// SAFETY: caller guarantees p is valid and off..off+2 lies within the pinned buffer.
 	unsafe {
 		p[off] as I64 | p[off + 1] as I64 << 8
 	}
@@ -96,6 +97,7 @@ fun ReadU16LEPtr(p: *U8, off: I64) -> I64 {
 @NoGC
 @Inline
 fun ReadU32LEPtr(p: *U8, off: I64) -> U32 {
+	// SAFETY: caller guarantees p is valid and off..off+4 lies within the pinned buffer.
 	unsafe {
 		let b0 = p[off] as U32
 		let b1 = p[off + 1] as U32
