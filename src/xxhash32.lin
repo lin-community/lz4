@@ -9,7 +9,7 @@ const XXH_PRIME32_5: U32 = 374761393 as U32
 @NoGC
 @Inline
 fun XxhRotl32(x: U32, r: U32) -> U32 {
-	x << r | x >> 32 as U32 - r
+	(x << r) | (x >> (32 as U32 - r))
 }
 
 @NoGC
@@ -21,11 +21,11 @@ fun XxhRound(acc: U32, lane: U32) -> U32 {
 @NoGC
 @Inline
 fun XxhAvalanche(h: U32) -> U32 {
-	var h32 = h ^ h >> 15
+	var h32 = h ^ (h >> 15)
 	h32 = h32 * XXH_PRIME32_2
-	h32 = h32 ^ h32 >> 13
+	h32 = h32 ^ (h32 >> 13)
 	h32 = h32 * XXH_PRIME32_3
-	h32 = h32 ^ h32 >> 16
+	h32 = h32 ^ (h32 >> 16)
 	h32
 }
 
@@ -75,7 +75,9 @@ fun XxHash32Kernel(p: *U8, length: I64, seed: U32) -> U32 {
 
 fun XxHash32SliceRange(data: Slice[U8], start: I64, end: I64, seed: U32) -> U32 {
 	let length = end - start
-	if length <= 0 { return XxhAvalanche(seed + XXH_PRIME32_5) }
+	if length <= 0 {
+		return XxhAvalanche(seed + XXH_PRIME32_5)
+	}
 	fixed (data) {
 		// SAFETY: data is pinned by fixed and start..end is validated within data bounds.
 		unsafe {
@@ -182,7 +184,9 @@ def XxHash32Hasher {
 	/// Feeds all bytes of `data` into the hasher.
 	pub fun UpdateSlice(var self, data: Slice[U8]) {
 		let n = data.Len()
-		if n <= 0 { return }
+		if n <= 0 {
+			return
+		}
 		self.totalLen = self.totalLen + n as U64
 		var p: I64 = 0
 
@@ -233,7 +237,8 @@ def XxHash32Hasher {
 	pub fun Digest(self) -> U32 {
 		var h32: U32 = 0 as U32
 		if self.totalLen >= 16 as U64 {
-			h32 = XxhRotl32(self.v1, 1 as U32) + XxhRotl32(self.v2, 7 as U32) + XxhRotl32(self.v3, 12 as U32) + XxhRotl32(self.v4, 18 as U32)
+			h32 = XxhRotl32(self.v1, 1 as U32) + XxhRotl32(self.v2, 7 as U32) +
+				XxhRotl32(self.v3, 12 as U32) + XxhRotl32(self.v4, 18 as U32)
 		} else {
 			h32 = self.seed + XXH_PRIME32_5
 		}

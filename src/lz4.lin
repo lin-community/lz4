@@ -53,7 +53,9 @@ def Lz4Error {
 def Lz4Error: ToString {
 	/// Formats this error as `message`, or as the `kind` name when `message` is empty.
 	pub fun ToString(self) -> String {
-		if self.message.Len() == 0 { return self.kind.ToString() }
+		if self.message.Len() == 0 {
+			return self.kind.ToString()
+		}
 		self.message
 	}
 }
@@ -89,7 +91,7 @@ pub fun BytesToString(data: List[U8]) -> String {
 fun ReadU16LEPtr(p: *U8, off: I64) -> I64 {
 	// SAFETY: caller guarantees p is valid and off..off+2 lies within the pinned buffer.
 	unsafe {
-		p[off] as I64 | p[off + 1] as I64 << 8
+		(p[off] as I64) | ((p[off + 1] as I64) << 8)
 	}
 }
 
@@ -103,7 +105,7 @@ fun ReadU32LEPtr(p: *U8, off: I64) -> U32 {
 		let b1 = p[off + 1] as U32
 		let b2 = p[off + 2] as U32
 		let b3 = p[off + 3] as U32
-		b0 | b1 << 8 | b2 << 16 | b3 << 24
+		b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
 	}
 }
 
@@ -115,7 +117,7 @@ fun ReadU32LESlice(data: Slice[U8], off: I64) -> U32 {
 	let b1 = data[off + 1] as U32
 	let b2 = data[off + 2] as U32
 	let b3 = data[off + 3] as U32
-	b0 | b1 << 8 | b2 << 16 | b3 << 24
+	b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
 }
 
 /// Reads a little-endian `U64` from slice `data` at byte offset `off`.
@@ -124,7 +126,7 @@ fun ReadU32LESlice(data: Slice[U8], off: I64) -> U32 {
 fun ReadU64LESlice(data: Slice[U8], off: I64) -> U64 {
 	let lo = ReadU32LESlice(data, off) as U64
 	let hi = ReadU32LESlice(data, off + 4) as U64
-	lo | hi << 32
+	lo | (hi << 32)
 }
 
 fun ReadU32LE(data: List[U8], off: I64) -> U32 {
@@ -132,21 +134,21 @@ fun ReadU32LE(data: List[U8], off: I64) -> U32 {
 }
 
 fun WriteU32LE(out: List[U8], val: U32) {
-	out.Push((val & 0xFF as U32) as U8)
-	out.Push((val >> 8 & 0xFF as U32) as U8)
-	out.Push((val >> 16 & 0xFF as U32) as U8)
-	out.Push((val >> 24 & 0xFF as U32) as U8)
+	out.Push((val & (0xFF as U32)) as U8)
+	out.Push(((val >> 8) & (0xFF as U32)) as U8)
+	out.Push(((val >> 16) & (0xFF as U32)) as U8)
+	out.Push(((val >> 24) & (0xFF as U32)) as U8)
 }
 
 fun WriteU64LE(out: List[U8], val: U64) {
-	WriteU32LE(out, (val & 0xFFFFFFFF as U64) as U32)
-	WriteU32LE(out, (val >> 32 & 0xFFFFFFFF as U64) as U32)
+	WriteU32LE(out, (val & (0xFFFFFFFF as U64)) as U32)
+	WriteU32LE(out, ((val >> 32) & (0xFFFFFFFF as U64)) as U32)
 }
 
 /// Overwrites 4 bytes at `off` in `out` with little-endian `val`.
 fun SetU32LEAt(out: List[U8], off: I64, val: U32) {
-	out.Set(off, (val & 0xFF as U32) as U8)
-	out.Set(off + 1, (val >> 8 & 0xFF as U32) as U8)
-	out.Set(off + 2, (val >> 16 & 0xFF as U32) as U8)
-	out.Set(off + 3, (val >> 24 & 0xFF as U32) as U8)
+	out.Set(off, (val & (0xFF as U32)) as U8)
+	out.Set(off + 1, ((val >> 8) & (0xFF as U32)) as U8)
+	out.Set(off + 2, ((val >> 16) & (0xFF as U32)) as U8)
+	out.Set(off + 3, ((val >> 24) & (0xFF as U32)) as U8)
 }

@@ -23,16 +23,20 @@ const LZ4_HASH_PRIME: U32 = 2654435761 as U32
 ///
 /// Returns `0` if `inputSize <= 0`. Saturates at `I64.Max` if the bound would overflow.
 pub fun CompressBlockBound(inputSize: I64) -> I64 {
-	if inputSize <= 0 { return 0 }
+	if inputSize <= 0 {
+		return 0
+	}
 	let extra = inputSize / 255 + 16
-	if inputSize > 9223372036854775807 - extra { return 9223372036854775807 }
+	if inputSize > 9223372036854775807 - extra {
+		return 9223372036854775807
+	}
 	inputSize + extra
 }
 
 @NoGC
 @Inline
 fun Lz4Hash4(val: U32) -> I64 {
-	(val * LZ4_HASH_PRIME >> (32 - LZ4_HASH_LOG) as U32) as I64
+	((val * LZ4_HASH_PRIME) >> ((32 - LZ4_HASH_LOG) as U32)) as I64
 }
 
 /// Emits the final literal run into a raw output buffer; returns `-1` if `dstCap` is exceeded.
@@ -41,10 +45,18 @@ fun EmitLastLiteralsKernel(src: *U8, anchor: I64, end: I64, dst: *U8, dstCap: I6
 	// SAFETY: caller pins src and dst; bounds checks keep all literal reads in anchor..end and writes in 0..dstCap.
 	unsafe {
 		let litLen = end - anchor
-		if litLen <= 0 { return opIn }
-		let extraBytes = if litLen >= 15 { (litLen - 15) / 255 + 1 } else { 0 }
+		if litLen <= 0 {
+			return opIn
+		}
+		let extraBytes = if litLen >= 15 {
+			(litLen - 15) / 255 + 1
+		} else {
+			0
+		}
 		let need = 1 + extraBytes + litLen
-		if opIn > dstCap - need { return -1 }
+		if opIn > dstCap - need {
+			return -1
+		}
 		var op = opIn
 		if litLen >= 15 {
 			dst[op] = 0xF0 as U8
@@ -111,7 +123,9 @@ fun CompressBlockKernel(src: *U8, start: I64, end: I64, dst: *U8, dstCap: I64, t
 				ip += step
 			}
 
-			if refPos < 0 { break }
+			if refPos < 0 {
+				break
+			}
 
 			// Catch up backwards while both literal run and match can extend left.
 			for ip > anchor && refPos > start && src[ip - 1] == src[refPos - 1] {
@@ -131,7 +145,7 @@ fun CompressBlockKernel(src: *U8, start: I64, end: I64, dst: *U8, dstCap: I64, t
 				if eq == 0xFFFF as U32 {
 					matchLen += 16
 				} else {
-					matchLen += bits.TrailingZeros32(~eq & 0xFFFF as U32)
+					matchLen += bits.TrailingZeros32(~eq & (0xFFFF as U32))
 					fast = false
 				}
 			}
@@ -150,14 +164,24 @@ fun CompressBlockKernel(src: *U8, start: I64, end: I64, dst: *U8, dstCap: I64, t
 			}
 
 			let mlCode = matchLen - LZ4_MIN_MATCH
-			let litExtra = if litLen >= 15 { (litLen - 15) / 255 + 1 } else { 0 }
-			let mlExtra = if mlCode >= 15 { (mlCode - 15) / 255 + 1 } else { 0 }
+			let litExtra = if litLen >= 15 {
+				(litLen - 15) / 255 + 1
+			} else {
+				0
+			}
+			let mlExtra = if mlCode >= 15 {
+				(mlCode - 15) / 255 + 1
+			} else {
+				0
+			}
 			let need = 1 + litExtra + litLen + 2 + mlExtra
-			if op > dstCap - need { return -1 }
+			if op > dstCap - need {
+				return -1
+			}
 
 			let tokLit = if litLen >= 15 { 15 } else { litLen }
 			let tokMatch = if mlCode >= 15 { 15 } else { mlCode }
-			dst[op] = (tokLit << 4 | tokMatch) as U8
+			dst[op] = ((tokLit << 4) | tokMatch) as U8
 			op += 1
 
 			if litLen >= 15 {
@@ -177,7 +201,7 @@ fun CompressBlockKernel(src: *U8, start: I64, end: I64, dst: *U8, dstCap: I64, t
 			}
 
 			dst[op] = (offset & 0xFF) as U8
-			dst[op + 1] = (offset >> 8 & 0xFF) as U8
+			dst[op + 1] = ((offset >> 8) & 0xFF) as U8
 			op += 2
 
 			if mlCode >= 15 {
@@ -207,7 +231,9 @@ fun CompressBlockKernel(src: *U8, start: I64, end: I64, dst: *U8, dstCap: I64, t
 /// Compresses the byte range `[start..end)` of a read-only slice into a raw LZ4 block.
 fun CompressBlockRangeSlice(src: Slice[U8], start: I64, end: I64) -> List[U8] {
 	let srcLen = end - start
-	if srcLen <= 0 { return [] }
+	if srcLen <= 0 {
+		return []
+	}
 	let bound = CompressBlockBound(srcLen)
 	var cap = if srcLen < 16384 { srcLen } else { 16384 }
 	if cap > bound {
@@ -218,7 +244,7 @@ fun CompressBlockRangeSlice(src: Slice[U8], start: I64, end: I64) -> List[U8] {
 	// SAFETY: WithCapacity(cap) reserves backing storage; CompressBlockKernel writes 0..result before SetLen(result).
 	unsafe out.SetLen(cap)
 	// SAFETY: POD hash table initialized to zero before lookup inside CompressBlockKernel.
-	var table: Array[I64, LZ4_HASH_SIZE] = unsafe { mem.Uninit[Array[I64, 4096]]() }
+	let table: Array[I64, LZ4_HASH_SIZE] = unsafe { mem.Uninit[Array[I64, 4096]]() }
 
 	fixed (src) {
 		// SAFETY: src is pinned by fixed and table lives on the stack for the duration of compression.
@@ -281,48 +307,72 @@ fun ScanBlockKernel(src: *U8, start: I64, end: I64, baseOutLen: I64, historyFloo
 			let token = src[ip] as I64
 			ip += 1
 
-			var litLen = token >> 4 & 0x0F
+			var litLen = (token >> 4) & 0x0F
 			if litLen == 15 {
 				for true {
-					if ip >= end { return DECODE_ERR_EOF }
+					if ip >= end {
+						return DECODE_ERR_EOF
+					}
 					let extra = src[ip] as I64
 					ip += 1
-					if litLen > maxBlockOutput - produced - extra { return DECODE_ERR_TOO_LARGE }
+					if litLen > maxBlockOutput - produced - extra {
+						return DECODE_ERR_TOO_LARGE
+					}
 					litLen += extra
-					if extra != 255 { break }
+					if extra != 255 {
+						break
+					}
 				}
 			}
 
-			if litLen > end - ip { return DECODE_ERR_EOF }
-			if litLen > maxBlockOutput - produced { return DECODE_ERR_TOO_LARGE }
+			if litLen > end - ip {
+				return DECODE_ERR_EOF
+			}
+			if litLen > maxBlockOutput - produced {
+				return DECODE_ERR_TOO_LARGE
+			}
 			produced += litLen
 			ip += litLen
 
 			if ip == end {
-				if token & 0x0F != 0 { return DECODE_ERR_MALFORMED }
+				if (token & 0x0F) != 0 {
+					return DECODE_ERR_MALFORMED
+				}
 				break
 			}
 
-			if end - ip < 2 { return DECODE_ERR_EOF }
+			if end - ip < 2 {
+				return DECODE_ERR_EOF
+			}
 			let offset = ReadU16LEPtr(src, ip) as I64
 			ip += 2
 
 			let availHistory = baseOutLen + produced - historyFloor
-			if offset == 0 || offset > availHistory { return DECODE_ERR_INVALID_OFFSET }
+			if offset == 0 || offset > availHistory {
+				return DECODE_ERR_INVALID_OFFSET
+			}
 
 			var matchLen = (token & 0x0F) + LZ4_MIN_MATCH
-			if token & 0x0F == 15 {
+			if (token & 0x0F) == 15 {
 				for true {
-					if ip >= end { return DECODE_ERR_EOF }
+					if ip >= end {
+						return DECODE_ERR_EOF
+					}
 					let extra = src[ip] as I64
 					ip += 1
-					if matchLen > maxBlockOutput - produced - extra { return DECODE_ERR_TOO_LARGE }
+					if matchLen > maxBlockOutput - produced - extra {
+						return DECODE_ERR_TOO_LARGE
+					}
 					matchLen += extra
-					if extra != 255 { break }
+					if extra != 255 {
+						break
+					}
 				}
 			}
 
-			if matchLen > maxBlockOutput - produced { return DECODE_ERR_TOO_LARGE }
+			if matchLen > maxBlockOutput - produced {
+				return DECODE_ERR_TOO_LARGE
+			}
 			produced += matchLen
 		}
 
@@ -342,13 +392,15 @@ fun DecodeBlockWriteKernel(src: *U8, start: I64, end: I64, dst: *U8, baseOutLen:
 			let token = src[ip] as I64
 			ip += 1
 
-			var litLen = token >> 4 & 0x0F
+			var litLen = (token >> 4) & 0x0F
 			if litLen == 15 {
 				for true {
 					let extra = src[ip] as I64
 					ip += 1
 					litLen += extra
-					if extra != 255 { break }
+					if extra != 255 {
+						break
+					}
 				}
 			}
 
@@ -358,18 +410,22 @@ fun DecodeBlockWriteKernel(src: *U8, start: I64, end: I64, dst: *U8, baseOutLen:
 				ip += litLen
 			}
 
-			if ip == end { break }
+			if ip == end {
+				break
+			}
 
 			let offset = ReadU16LEPtr(src, ip) as I64
 			ip += 2
 
 			var matchLen = (token & 0x0F) + LZ4_MIN_MATCH
-			if token & 0x0F == 15 {
+			if (token & 0x0F) == 15 {
 				for true {
 					let extra = src[ip] as I64
 					ip += 1
 					matchLen += extra
-					if extra != 255 { break }
+					if extra != 255 {
+						break
+					}
 				}
 			}
 
@@ -410,7 +466,14 @@ fun DecodeErrorFromCode(code: I64) -> Lz4Error {
 }
 
 /// Decompresses block bytes `[start..end)` from `src` into `out`, appending at `blockOutStart`.
-fun DecompressBlockIntoSlices(src: Slice[U8], start: I64, end: I64, out: List[U8], historyFloor: I64, maxBlockOutput: I64) -> Unit ! Lz4Error {
+fun DecompressBlockIntoSlices(
+	src: Slice[U8],
+	start: I64,
+	end: I64,
+	out: List[U8],
+	historyFloor: I64,
+	maxBlockOutput: I64,
+) -> Unit ! Lz4Error {
 	if maxBlockOutput < 0 {
 		return .Err(Lz4Error.New(.InvalidArgument, "lz4: negative maxOutputSize"))
 	}
@@ -424,8 +487,12 @@ fun DecompressBlockIntoSlices(src: Slice[U8], start: I64, end: I64, out: List[U8
 			}
 		}
 	}
-	if produced < 0 { return .Err(DecodeErrorFromCode(produced)) }
-	if produced == 0 { return .Ok(.()) }
+	if produced < 0 {
+		return .Err(DecodeErrorFromCode(produced))
+	}
+	if produced == 0 {
+		return .Ok(.())
+	}
 	out.Reserve(produced)
 	// SAFETY: Reserve(produced) guarantees capacity, and DecodeBlockWriteKernel writes all produced bytes before read.
 	unsafe out.SetLen(baseOutLen + produced)
@@ -453,9 +520,13 @@ fun DecompressBlockSlice(src: Slice[U8], maxOutputSize: I64) -> List[U8] ! Lz4Er
 			}
 		}
 	}
-	if produced < 0 { return .Err(DecodeErrorFromCode(produced)) }
+	if produced < 0 {
+		return .Err(DecodeErrorFromCode(produced))
+	}
 	let out = List[U8].WithCapacity(produced)
-	if produced == 0 { return .Ok(out) }
+	if produced == 0 {
+		return .Ok(out)
+	}
 	// SAFETY: WithCapacity(produced) guarantees capacity, and DecodeBlockWriteKernel writes every byte in 0..produced.
 	unsafe out.SetLen(produced)
 	fixed (src, out) {

@@ -23,10 +23,10 @@ fun MakePseudoRandom(n: I64, seed: U32) -> List[U8] {
 	var i: I64 = 0
 	for i < n {
 		// xorshift32
-		state = state ^ state << 13
-		state = state ^ state >> 17
-		state = state ^ state << 5
-		out.Push((state & 0xFF as U32) as U8)
+		state = state ^ (state << 13)
+		state = state ^ (state >> 17)
+		state = state ^ (state << 5)
+		out.Push((state & (0xFF as U32)) as U8)
 		i += 1
 	}
 	out
@@ -69,7 +69,7 @@ fun TestXxHash32KnownVectors(t: ^testing.Test) {
 
 	// Official LZ4 Frame header descriptor [FLG=0x64, BD=0x70] -> HC = 0xB9
 	let desc: List[U8] = [0x64 as U8, 0x70 as U8]
-	let hc = (XxHash32(desc, 0 as U32) >> 8 & 0xFF as U32) as U8
+	let hc = ((XxHash32(desc, 0 as U32) >> 8) & (0xFF as U32)) as U8
 	t.Equal(hc, 0xB9 as U8)
 }
 
@@ -84,7 +84,11 @@ fun TestXxHash32StreamingMatchesOneShot(t: ^testing.Test) {
 		var h = XxHash32Hasher.New(0 as U32)
 		var pos: I64 = 0
 		for pos < data.Len() {
-			let end = if pos + cs < data.Len() { pos + cs } else { data.Len() }
+			let end = if pos + cs < data.Len() {
+				pos + cs
+			} else {
+				data.Len()
+			}
 			let part: List[U8] = []
 			var i = pos
 			for i < end {
@@ -159,7 +163,9 @@ fun TestBlockOverlappingRleMatches(t: ^testing.Test) {
 
 	// Hand-crafted overlapping match blocks (offset 1, 2, 3, 4)
 	// Offset 1: 1 literal 'X', match offset=1, matchLen=4+6=10, then 5 trailing literals "12345"
-	let rawOff1: List[U8] = [0x16 as U8, b'X', 0x01 as U8, 0x00 as U8, 0x50 as U8, b'1', b'2', b'3', b'4', b'5']
+	let rawOff1: List[U8] = [
+		0x16 as U8, b'X', 0x01 as U8, 0x00 as U8, 0x50 as U8, b'1', b'2', b'3', b'4', b'5',
+	]
 	match DecompressBlock(rawOff1, 32) {
 		.Ok(dec) => t.Equal(BytesToString(dec), "XXXXXXXXXXX12345")
 		.Err(e) => t.Error(e.ToString())
@@ -180,7 +186,9 @@ fun TestBlockOverlappingRleMatches(t: ^testing.Test) {
 	}
 
 	// Offset 4: 4 literals "abcd", match offset=4, matchLen=4+4=8
-	let rawOff4: List[U8] = [0x44 as U8, b'a', b'b', b'c', b'd', 0x04 as U8, 0x00 as U8, 0x10 as U8, b'!']
+	let rawOff4: List[U8] = [
+		0x44 as U8, b'a', b'b', b'c', b'd', 0x04 as U8, 0x00 as U8, 0x10 as U8, b'!',
+	]
 	match DecompressBlock(rawOff4, 32) {
 		.Ok(dec) => t.Equal(BytesToString(dec), "abcdabcdabcd!")
 		.Err(e) => t.Error(e.ToString())
@@ -279,7 +287,11 @@ fun TestBlockDecompressErrors(t: ^testing.Test) {
 @Test
 fun TestFrameStandardVectors(t: ^testing.Test) {
 	// Official empty LZ4 frame (FLG=0x64, BD=0x70, HC=0xB9, EndMark=0, ContentChecksum=0x02CC5D05)
-	let expectedEmptyFrame: List[U8] = [0x04 as U8, 0x22 as U8, 0x4D as U8, 0x18 as U8, 0x64 as U8, 0x70 as U8, 0xB9 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8, 0x05 as U8, 0x5D as U8, 0xCC as U8, 0x02 as U8]
+	let expectedEmptyFrame: List[U8] = [
+		0x04 as U8, 0x22 as U8, 0x4D as U8, 0x18 as U8, 0x64 as U8, 0x70 as U8, 0xB9 as U8,
+		0x00 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8, 0x05 as U8, 0x5D as U8, 0xCC as U8,
+		0x02 as U8,
+	]
 	let compEmpty = Compress([])
 	AssertBytesEqual(t, compEmpty, expectedEmptyFrame, "empty frame wire format")
 
@@ -405,10 +417,10 @@ fun TestFrameConcatenatedSkippableAndLinkedBlocks(t: ^testing.Test) {
 	let descStart = linked.Len()
 	linked.Push(0x40 as U8)
 	linked.Push(0x40 as U8)
-	let hc = (XxHash32Range(linked, descStart, linked.Len(), 0 as U32) >> 8 & 0xFF as U32) as U8
+	let hc = ((XxHash32Range(linked, descStart, linked.Len(), 0 as U32) >> 8) & (0xFF as U32)) as U8
 	linked.Push(hc)
 	// Block 1: uncompressed "HelloWorld"
-	WriteU32LE(linked, 10 as U32 | 0x80000000 as U32)
+	WriteU32LE(linked, (10 as U32) | (0x80000000 as U32))
 	for b in BytesFromString("HelloWorld") {
 		linked.Push(b)
 	}
@@ -453,7 +465,7 @@ fun TestFrameCorruptionAndTruncationErrors(t: ^testing.Test) {
 
 	// 1. Corrupt header checksum (index 4+2+8 = 14)
 	let badHc = BytesFromSlice(BytesToString(valid).Bytes())
-	badHc.Set(14, badHc[14] ^ 0xFF as U8)
+	badHc.Set(14, badHc[14] ^ (0xFF as U8))
 	match Decompress(badHc) {
 		.Ok(_) => t.Error("expected ChecksumMismatch on bad HC")
 		.Err(e) => t.Assert(e.kind == .ChecksumMismatch)
@@ -462,7 +474,7 @@ fun TestFrameCorruptionAndTruncationErrors(t: ^testing.Test) {
 	// 2. Corrupt content checksum (last byte)
 	let badContentSum = BytesFromSlice(BytesToString(valid).Bytes())
 	let lastIdx = badContentSum.Len() - 1
-	badContentSum.Set(lastIdx, badContentSum[lastIdx] ^ 0x01 as U8)
+	badContentSum.Set(lastIdx, badContentSum[lastIdx] ^ (0x01 as U8))
 	match Decompress(badContentSum) {
 		.Ok(_) => t.Error("expected ChecksumMismatch on bad content checksum")
 		.Err(e) => t.Assert(e.kind == .ChecksumMismatch)
@@ -471,36 +483,45 @@ fun TestFrameCorruptionAndTruncationErrors(t: ^testing.Test) {
 	// 3. Corrupt block checksum (just before EndMark + ContentChecksum, i.e. len - 9)
 	let badBlockSum = BytesFromSlice(BytesToString(valid).Bytes())
 	let blkSumIdx = badBlockSum.Len() - 9
-	badBlockSum.Set(blkSumIdx, badBlockSum[blkSumIdx] ^ 0x01 as U8)
+	badBlockSum.Set(blkSumIdx, badBlockSum[blkSumIdx] ^ (0x01 as U8))
 	match Decompress(badBlockSum) {
 		.Ok(_) => t.Error("expected ChecksumMismatch on bad block checksum")
 		.Err(e) => t.Assert(e.kind == .ChecksumMismatch)
 	}
 
 	// 4. Unsupported version bits (FLG = 0x80)
-	let badVer: List[U8] = [0x04 as U8, 0x22 as U8, 0x4D as U8, 0x18 as U8, 0x80 as U8, 0x40 as U8, 0x00 as U8]
+	let badVer: List[U8] = [
+		0x04 as U8, 0x22 as U8, 0x4D as U8, 0x18 as U8, 0x80 as U8, 0x40 as U8, 0x00 as U8,
+	]
 	match Decompress(badVer) {
 		.Ok(_) => t.Error("expected UnsupportedVersion")
 		.Err(e) => t.Assert(e.kind == .UnsupportedVersion)
 	}
 
 	// 5. Reserved bit in FLG (0x02)
-	let badFlg: List[U8] = [0x04 as U8, 0x22 as U8, 0x4D as U8, 0x18 as U8, 0x62 as U8, 0x40 as U8, 0x00 as U8]
+	let badFlg: List[U8] = [
+		0x04 as U8, 0x22 as U8, 0x4D as U8, 0x18 as U8, 0x62 as U8, 0x40 as U8, 0x00 as U8,
+	]
 	match Decompress(badFlg) {
 		.Ok(_) => t.Error("expected MalformedHeader on FLG reserved bit")
 		.Err(e) => t.Assert(e.kind == .MalformedHeader)
 	}
 
 	// 6. Invalid BD block max size id (0x30 -> id=3)
-	let badBd: List[U8] = [0x04 as U8, 0x22 as U8, 0x4D as U8, 0x18 as U8, 0x60 as U8, 0x30 as U8, 0x00 as U8]
+	let badBd: List[U8] = [
+		0x04 as U8, 0x22 as U8, 0x4D as U8, 0x18 as U8, 0x60 as U8, 0x30 as U8, 0x00 as U8,
+	]
 	match Decompress(badBd) {
 		.Ok(_) => t.Error("expected MalformedHeader on BD block size id")
 		.Err(e) => t.Assert(e.kind == .MalformedHeader)
 	}
 
 	// 7. Preset dictionary flag (FLG = 0x61) with valid HC -> UnsupportedFeature
-	let dictFrame: List[U8] = [0x04 as U8, 0x22 as U8, 0x4D as U8, 0x18 as U8, 0x61 as U8, 0x40 as U8, 0x01 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8]
-	let dictHc = (XxHash32Range(dictFrame, 4, 10, 0 as U32) >> 8 & 0xFF as U32) as U8
+	let dictFrame: List[U8] = [
+		0x04 as U8, 0x22 as U8, 0x4D as U8, 0x18 as U8, 0x61 as U8, 0x40 as U8, 0x01 as U8,
+		0x00 as U8, 0x00 as U8, 0x00 as U8,
+	]
+	let dictHc = ((XxHash32Range(dictFrame, 4, 10, 0 as U32) >> 8) & (0xFF as U32)) as U8
 	dictFrame.Push(dictHc)
 	match Decompress(dictFrame) {
 		.Ok(_) => t.Error("expected UnsupportedFeature on DictID")
@@ -510,7 +531,7 @@ fun TestFrameCorruptionAndTruncationErrors(t: ^testing.Test) {
 	// 8. Mismatched ContentSize (claim 999 bytes for empty content)
 	let badSize: List[U8] = [0x04 as U8, 0x22 as U8, 0x4D as U8, 0x18 as U8, 0x68 as U8, 0x40 as U8]
 	WriteU64LE(badSize, 999 as U64)
-	let sizeHc = (XxHash32Range(badSize, 4, badSize.Len(), 0 as U32) >> 8 & 0xFF as U32) as U8
+	let sizeHc = ((XxHash32Range(badSize, 4, badSize.Len(), 0 as U32) >> 8) & (0xFF as U32)) as U8
 	badSize.Push(sizeHc)
 	WriteU32LE(badSize, 0 as U32)
 	match Decompress(badSize) {
@@ -539,8 +560,10 @@ fun TestFrameCorruptionAndTruncationErrors(t: ^testing.Test) {
 	}
 
 	// 10. Block size exceeding frame blockMaxSize (64KB = 65536, claim 65537)
-	let tooBigBlk: List[U8] = [0x04 as U8, 0x22 as U8, 0x4D as U8, 0x18 as U8, 0x60 as U8, 0x40 as U8]
-	let tooBigHc = (XxHash32Range(tooBigBlk, 4, 6, 0 as U32) >> 8 & 0xFF as U32) as U8
+	let tooBigBlk: List[U8] = [
+		0x04 as U8, 0x22 as U8, 0x4D as U8, 0x18 as U8, 0x60 as U8, 0x40 as U8,
+	]
+	let tooBigHc = ((XxHash32Range(tooBigBlk, 4, 6, 0 as U32) >> 8) & (0xFF as U32)) as U8
 	tooBigBlk.Push(tooBigHc)
 	WriteU32LE(tooBigBlk, 65537 as U32)
 	match Decompress(tooBigBlk) {
@@ -572,7 +595,7 @@ fun TestFrameCompressedBlockHeaderAndErrorFormatting(t: ^testing.Test) {
 	let frame = Compress(src)
 	t.Equal(ReadU32LE(frame, 0), 0x184D2204 as U32)
 	let blkHdr = ReadU32LE(frame, 7)
-	t.Equal(blkHdr & 0x80000000 as U32, 0 as U32)
+	t.Equal(blkHdr & (0x80000000 as U32), 0 as U32)
 	t.Assert(blkHdr as I64 < 64)
 	match Decompress(frame) {
 		.Ok(dec) => AssertBytesEqual(t, dec, src, "compressed frame block")
@@ -599,7 +622,9 @@ fun TestFrameCompressedBlockHeaderAndErrorFormatting(t: ^testing.Test) {
 @Test
 fun TestBlockNonOverlappingMatchCopy(t: ^testing.Test) {
 	// 4 literals "abcd", match offset=4 length=4 (non-overlapping bulk copy), then 3 last literals.
-	let raw: List[U8] = [0x40 as U8, b'a', b'b', b'c', b'd', 0x04 as U8, 0x00 as U8, 0x30 as U8, b'X', b'Y', b'Z']
+	let raw: List[U8] = [
+		0x40 as U8, b'a', b'b', b'c', b'd', 0x04 as U8, 0x00 as U8, 0x30 as U8, b'X', b'Y', b'Z',
+	]
 	match DecompressBlock(raw, 64) {
 		.Ok(dec) => t.Equal(BytesToString(dec), "abcdabcdXYZ")
 		.Err(e) => t.Error(e.ToString())
@@ -625,7 +650,7 @@ fun TestFrameDeclaredContentSizeAndUncompressedBounds(t: ^testing.Test) {
 	declared.Push(0x68 as U8) // version 01, B.Indep=1, ContentSize=1, no checksum
 	declared.Push(0x40 as U8) // 64KB blocks
 	WriteU64LE(declared, 999 as U64)
-	let hc = (XxHash32Range(declared, descStart, declared.Len(), 0 as U32) >> 8 & 0xFF as U32) as U8
+	let hc = ((XxHash32Range(declared, descStart, declared.Len(), 0 as U32) >> 8) & (0xFF as U32)) as U8
 	declared.Push(hc)
 	WriteU32LE(declared, 0 as U32)
 
@@ -647,7 +672,7 @@ fun TestFrameDeclaredContentSizeAndUncompressedBounds(t: ^testing.Test) {
 	hugeDeclared.Push(0x68 as U8)
 	hugeDeclared.Push(0x40 as U8)
 	WriteU64LE(hugeDeclared, 0xFFFFFFFFFFFFFFFF as U64)
-	let hugeHc = (XxHash32Range(hugeDeclared, hugeDescStart, hugeDeclared.Len(), 0 as U32) >> 8 & 0xFF as U32) as U8
+	let hugeHc = ((XxHash32Range(hugeDeclared, hugeDescStart, hugeDeclared.Len(), 0 as U32) >> 8) & (0xFF as U32)) as U8
 	hugeDeclared.Push(hugeHc)
 	WriteU32LE(hugeDeclared, 0 as U32)
 	match Decompress(hugeDeclared) {
@@ -662,9 +687,9 @@ fun TestFrameDeclaredContentSizeAndUncompressedBounds(t: ^testing.Test) {
 	hello.Push(0x68 as U8)
 	hello.Push(0x40 as U8)
 	WriteU64LE(hello, 5 as U64)
-	let helloHc = (XxHash32Range(hello, helloDescStart, hello.Len(), 0 as U32) >> 8 & 0xFF as U32) as U8
+	let helloHc = ((XxHash32Range(hello, helloDescStart, hello.Len(), 0 as U32) >> 8) & (0xFF as U32)) as U8
 	hello.Push(helloHc)
-	WriteU32LE(hello, 5 as U32 | 0x80000000 as U32)
+	WriteU32LE(hello, (5 as U32) | (0x80000000 as U32))
 	for b in BytesFromString("hello") {
 		hello.Push(b)
 	}
@@ -685,9 +710,9 @@ fun TestFrameDeclaredContentSizeAndUncompressedBounds(t: ^testing.Test) {
 	let noDeclaredDescStart = noDeclared.Len()
 	noDeclared.Push(0x60 as U8)
 	noDeclared.Push(0x40 as U8)
-	let noDeclaredHc = (XxHash32Range(noDeclared, noDeclaredDescStart, noDeclared.Len(), 0 as U32) >> 8 & 0xFF as U32) as U8
+	let noDeclaredHc = ((XxHash32Range(noDeclared, noDeclaredDescStart, noDeclared.Len(), 0 as U32) >> 8) & (0xFF as U32)) as U8
 	noDeclared.Push(noDeclaredHc)
-	WriteU32LE(noDeclared, 5 as U32 | 0x80000000 as U32)
+	WriteU32LE(noDeclared, (5 as U32) | (0x80000000 as U32))
 	for b in BytesFromString("hello") {
 		noDeclared.Push(b)
 	}
@@ -709,10 +734,10 @@ fun MakeUncompressedFrameWithContentSize(payload: List[U8], declaredSize: U64) -
 	out.Push(0x68 as U8) // version 01, B.Indep=1, ContentSize=1, no checksum
 	out.Push(0x40 as U8) // 64KB blocks
 	WriteU64LE(out, declaredSize)
-	let hc = (XxHash32Range(out, descStart, out.Len(), 0 as U32) >> 8 & 0xFF as U32) as U8
+	let hc = ((XxHash32Range(out, descStart, out.Len(), 0 as U32) >> 8) & (0xFF as U32)) as U8
 	out.Push(hc)
 	if payload.Len() > 0 {
-		WriteU32LE(out, payload.Len() as U32 | 0x80000000 as U32)
+		WriteU32LE(out, (payload.Len() as U32) | (0x80000000 as U32))
 		out.AppendSlice(payload[0..payload.Len()])
 	}
 	WriteU32LE(out, 0 as U32)

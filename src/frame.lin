@@ -101,7 +101,9 @@ fun AppendFrameBlock(out: List[U8], sp: *U8, tp: *I64, pos: I64, chunkLen: I64, 
 			storedCompressed = result < chunkLen
 			break
 		}
-		if attemptCap >= chunkLen { break }
+		if attemptCap >= chunkLen {
+			break
+		}
 		// SAFETY: shrinking back to payloadPos (<= current length) before reserving larger capacity.
 		unsafe out.SetLen(payloadPos)
 		out.Reserve(chunkLen)
@@ -121,7 +123,7 @@ fun AppendFrameBlock(out: List[U8], sp: *U8, tp: *I64, pos: I64, chunkLen: I64, 
 
 	// SAFETY: shrinking back to payloadPos (<= current length) to write the uncompressed block fallback.
 	unsafe out.SetLen(payloadPos)
-	SetU32LEAt(out, headerPos, chunkLen as U32 | LZ4_BLOCK_UNCOMPRESSED_FLAG)
+	SetU32LEAt(out, headerPos, (chunkLen as U32) | LZ4_BLOCK_UNCOMPRESSED_FLAG)
 	out.Reserve(chunkLen)
 	// SAFETY: Reserve(chunkLen) guarantees capacity, and mem.Copy immediately fills payloadPos..payloadPos+chunkLen.
 	unsafe out.SetLen(payloadPos + chunkLen)
@@ -140,12 +142,20 @@ fun AppendFrameBlock(out: List[U8], sp: *U8, tp: *I64, pos: I64, chunkLen: I64, 
 fun CompressWithOptionsSlice(src: Slice[U8], opts: FrameOptions) -> List[U8] {
 	let maxBlock = opts.blockMaxSize.Bytes()
 	let totalLen = src.Len()
-	let blockCount = if totalLen == 0 { 0 } else { (totalLen - 1) / maxBlock + 1 }
+	let blockCount = if totalLen == 0 {
+		0
+	} else {
+		(totalLen - 1) / maxBlock + 1
+	}
 	let headerLen: I64 = 7 + (if opts.contentSize { 8 } else { 0 })
 	let perBlockOverhead: I64 = 4 + (if opts.blockChecksum { 4 } else { 0 })
 	let trailerLen: I64 = 4 + (if opts.contentChecksum { 4 } else { 0 })
 	let overhead = headerLen + blockCount * perBlockOverhead + trailerLen
-	let maxCap = if totalLen > 9223372036854775807 - overhead { totalLen } else { totalLen + overhead }
+	let maxCap = if totalLen > 9223372036854775807 - overhead {
+		totalLen
+	} else {
+		totalLen + overhead
+	}
 	let initialCap = if maxCap < 16384 { maxCap } else { 16384 }
 	let out = List[U8].WithCapacity(initialCap)
 
@@ -157,13 +167,13 @@ fun CompressWithOptionsSlice(src: Slice[U8], opts: FrameOptions) -> List[U8] {
 	// Version = 01 (0x40), B.Indep = 1 (0x20)
 	var flg: U8 = 0x60 as U8
 	if opts.blockChecksum {
-		flg = flg | 0x10 as U8
+		flg = flg | (0x10 as U8)
 	}
 	if opts.contentSize {
-		flg = flg | 0x08 as U8
+		flg = flg | (0x08 as U8)
 	}
 	if opts.contentChecksum {
-		flg = flg | 0x04 as U8
+		flg = flg | (0x04 as U8)
 	}
 	out.Push(flg)
 	out.Push(opts.blockMaxSize.BdCode())
@@ -173,13 +183,13 @@ fun CompressWithOptionsSlice(src: Slice[U8], opts: FrameOptions) -> List[U8] {
 	}
 
 	let descEnd = out.Len()
-	let hc = (XxHash32SliceRange(out.AsSlice(), descStart, descEnd, 0 as U32) >> 8 & 0xFF as U32) as U8
+	let hc = ((XxHash32SliceRange(out.AsSlice(), descStart, descEnd, 0 as U32) >> 8) & (0xFF as U32)) as U8
 	out.Push(hc)
 
 	// 3. Data Blocks (compressed directly into `out` with a reusable stack hash table)
 	if totalLen > 0 {
 		// SAFETY: POD hash table cleared/initialized before lookup inside CompressBlockKernel.
-		var table: Array[I64, LZ4_HASH_SIZE] = unsafe { mem.Uninit[Array[I64, 4096]]() }
+		let table: Array[I64, LZ4_HASH_SIZE] = unsafe { mem.Uninit[Array[I64, 4096]]() }
 		fixed (src) {
 			// SAFETY: src is pinned by fixed and table lives on the stack for all AppendFrameBlock calls.
 			unsafe {
@@ -223,14 +233,22 @@ pub fun CompressSlice(src: Slice[U8]) -> List[U8] {
 }
 
 fun BlockMaxSizeFromBd(bd: U8) -> I64 ! Lz4Error {
-	if bd & 0x8F as U8 != 0 as U8 {
+	if (bd & (0x8F as U8)) != 0 as U8 {
 		return .Err(Lz4Error.New(.MalformedHeader, "lz4: non-zero reserved bits in BD byte"))
 	}
-	let id = (bd >> 4 & 0x07 as U8) as I64
-	if id == 4 { return .Ok(65536) }
-	if id == 5 { return .Ok(262144) }
-	if id == 6 { return .Ok(1048576) }
-	if id == 7 { return .Ok(4194304) }
+	let id = ((bd >> 4) & (0x07 as U8)) as I64
+	if id == 4 {
+		return .Ok(65536)
+	}
+	if id == 5 {
+		return .Ok(262144)
+	}
+	if id == 6 {
+		return .Ok(1048576)
+	}
+	if id == 7 {
+		return .Ok(4194304)
+	}
 	.Err(Lz4Error.New(.MalformedHeader, "lz4: invalid block max size identifier in BD byte"))
 }
 
@@ -244,8 +262,16 @@ fun DecompressWithLimitSlice(src: Slice[U8], maxOutputSize: I64) -> List[U8] ! L
 		return .Err(Lz4Error.New(.UnexpectedEof, "lz4: input shorter than 4-byte frame magic"))
 	}
 
-	let est = if srcLen > (9223372036854775807 - 64) / 2 { 9223372036854775807 } else { srcLen * 2 + 64 }
-	let initialCap = if est < maxOutputSize { est } else { maxOutputSize }
+	let est = if srcLen > (9223372036854775807 - 64) / 2 {
+		9223372036854775807
+	} else {
+		srcLen * 2 + 64
+	}
+	let initialCap = if est < maxOutputSize {
+		est
+	} else {
+		maxOutputSize
+	}
 	let out = List[U8].WithCapacity(initialCap)
 	var pos: I64 = 0
 
@@ -257,7 +283,7 @@ fun DecompressWithLimitSlice(src: Slice[U8], maxOutputSize: I64) -> List[U8] ! L
 		pos += 4
 
 		// Skippable frame: 0x184D2A50..=0x184D2A5F
-		if magic & LZ4_SKIPPABLE_MAGIC_MASK == LZ4_SKIPPABLE_MAGIC_BASE {
+		if (magic & LZ4_SKIPPABLE_MAGIC_MASK) == LZ4_SKIPPABLE_MAGIC_BASE {
 			if srcLen - pos < 4 {
 				return .Err(Lz4Error.New(.UnexpectedEof, "lz4: truncated skippable frame size"))
 			}
@@ -284,19 +310,19 @@ fun DecompressWithLimitSlice(src: Slice[U8], maxOutputSize: I64) -> List[U8] ! L
 		let bd = src[pos + 1]
 		pos += 2
 
-		let version = (flg >> 6 & 0x03 as U8) as I64
+		let version = ((flg >> 6) & (0x03 as U8)) as I64
 		if version != 1 {
 			return .Err(Lz4Error.New(.UnsupportedVersion, "lz4: unsupported frame version"))
 		}
-		if flg & 0x02 as U8 != 0 as U8 {
+		if (flg & (0x02 as U8)) != 0 as U8 {
 			return .Err(Lz4Error.New(.MalformedHeader, "lz4: non-zero reserved bit in FLG byte"))
 		}
 
-		let blockIndep = flg & 0x20 as U8 != 0 as U8
-		let blockChecksum = flg & 0x10 as U8 != 0 as U8
-		let hasContentSize = flg & 0x08 as U8 != 0 as U8
-		let contentChecksum = flg & 0x04 as U8 != 0 as U8
-		let hasDictId = flg & 0x01 as U8 != 0 as U8
+		let blockIndep = (flg & (0x20 as U8)) != 0 as U8
+		let blockChecksum = (flg & (0x10 as U8)) != 0 as U8
+		let hasContentSize = (flg & (0x08 as U8)) != 0 as U8
+		let contentChecksum = (flg & (0x04 as U8)) != 0 as U8
+		let hasDictId = (flg & (0x01 as U8)) != 0 as U8
 
 		let blockMaxSize = try BlockMaxSizeFromBd(bd)
 
@@ -323,7 +349,7 @@ fun DecompressWithLimitSlice(src: Slice[U8], maxOutputSize: I64) -> List[U8] ! L
 		let expectedHc = src[pos]
 		pos += 1
 
-		let actualHc = (XxHash32SliceRange(src, descStart, descEnd, 0 as U32) >> 8 & 0xFF as U32) as U8
+		let actualHc = ((XxHash32SliceRange(src, descStart, descEnd, 0 as U32) >> 8) & (0xFF as U32)) as U8
 		if actualHc != expectedHc {
 			return .Err(Lz4Error.New(.ChecksumMismatch, "lz4: frame header checksum mismatch"))
 		}
@@ -350,9 +376,11 @@ fun DecompressWithLimitSlice(src: Slice[U8], maxOutputSize: I64) -> List[U8] ! L
 			let blockHeader = ReadU32LESlice(src, pos)
 			pos += 4
 
-			if blockHeader == 0 as U32 { break }
+			if blockHeader == 0 as U32 {
+				break
+			}
 
-			let isUncompressed = blockHeader & LZ4_BLOCK_UNCOMPRESSED_FLAG != 0 as U32
+			let isUncompressed = (blockHeader & LZ4_BLOCK_UNCOMPRESSED_FLAG) != 0 as U32
 			let blockSize = (blockHeader & LZ4_BLOCK_SIZE_MASK) as I64
 			if blockSize > blockMaxSize {
 				return .Err(Lz4Error.New(.MalformedBlock, "lz4: block size exceeds frame block max size"))
@@ -385,8 +413,16 @@ fun DecompressWithLimitSlice(src: Slice[U8], maxOutputSize: I64) -> List[U8] ! L
 				out.AppendSlice(src[blockStart..blockEnd])
 			} else {
 				let blockOutStart = out.Len()
-				let blockLimit = if blockMaxSize < remainingBudget { blockMaxSize } else { remainingBudget }
-				let historyFloor = if blockIndep { blockOutStart } else { frameOutStart }
+				let blockLimit = if blockMaxSize < remainingBudget {
+					blockMaxSize
+				} else {
+					remainingBudget
+				}
+				let historyFloor = if blockIndep {
+					blockOutStart
+				} else {
+					frameOutStart
+				}
 				try DecompressBlockIntoSlices(src, blockStart, blockEnd, out, historyFloor, blockLimit)
 			}
 		}
