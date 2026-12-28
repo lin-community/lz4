@@ -3,6 +3,8 @@
 //! Implements the LZ4 Block format, the standard LZ4 Frame format (v1.6.x),
 //! and xxHash32 checksums without any external dependencies.
 
+import core.mem as mem
+
 /// Classification of an LZ4 compression or decompression failure.
 pub enum Lz4ErrorKind {
 	InvalidMagic
@@ -96,16 +98,27 @@ fun ReadU16LEPtr(p: *U8, off: I64) -> I64 {
 }
 
 /// Reads a little-endian `U32` from raw pointer `p` at byte offset `off` (`@NoGC`).
-@NoGC
-@Inline
-fun ReadU32LEPtr(p: *U8, off: I64) -> U32 {
-	// SAFETY: caller guarantees p is valid and off..off+4 lies within the pinned buffer.
-	unsafe {
-		let b0 = p[off] as U32
-		let b1 = p[off + 1] as U32
-		let b2 = p[off + 2] as U32
-		let b3 = p[off + 3] as U32
-		b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+@When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64) {
+	@NoGC
+	@Inline
+	fun ReadU32LEPtr(p: *U8, off: I64) -> U32 {
+		// SAFETY: caller guarantees p is valid and off..off+4 lies within the pinned buffer.
+		unsafe mem.ReadUnaligned[U32]((p + off) as *U32)
+	}
+}
+
+@When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64) {
+	@NoGC
+	@Inline
+	fun ReadU32LEPtr(p: *U8, off: I64) -> U32 {
+		// SAFETY: caller guarantees p is valid and off..off+4 lies within the pinned buffer.
+		unsafe {
+			let b0 = p[off] as U32
+			let b1 = p[off + 1] as U32
+			let b2 = p[off + 2] as U32
+			let b3 = p[off + 3] as U32
+			b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+		}
 	}
 }
 

@@ -57,7 +57,7 @@ fun XxHash32Kernel(p: *U8, length: I64, seed: U32) -> U32 {
 
 		h32 = h32 + length as U32
 
-		for off + 4 <= length {
+		for length - off >= 4 {
 			h32 = h32 + ReadU32LEPtr(p, off) * XXH_PRIME32_3
 			h32 = XxhRotl32(h32, 17 as U32) * XXH_PRIME32_4
 			off += 4
