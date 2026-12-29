@@ -1,0 +1,451 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun HexNibble(c: U8) -> U8 {
+	if c >= b'0' && c <= b'9' {
+		return c - b'0'
+	}
+	if c >= b'a' && c <= b'f' {
+		return c - b'a' + 10 as U8
+	}
+	if c >= b'A' && c <= b'F' {
+		return c - b'A' + 10 as U8
+	}
+	panic "invalid hex character"
+}
+
+fun DecodeHex(s: String) -> List[U8] {
+	let raw = s.Bytes()
+	let n = raw.Len()
+	if n % 2 != 0 {
+		panic "odd-length hex string"
+	}
+	let out = List[U8].WithCapacity(n / 2)
+	var i: I64 = 0
+	for i < n {
+		let hi = HexNibble(raw[i])
+		let lo = HexNibble(raw[i + 1])
+		out.Push(((hi << 4) | lo) as U8)
+		i += 2
+	}
+	out
+}
+
+fun MakeZeros(n: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(0 as U8)
+		i += 1
+	}
+	out
+}
+
+fun MakeInteropMulti192K() -> List[U8] {
+	let out = List[U8].WithCapacity(196608)
+	let p0 = MakeRepeated(b"BLOCK0-LZ4-INTEROP-0123456789-", 65536)
+	let p1 = MakeRepeated(b"BLOCK1-ALPHA-BETA-GAMMA-DELTA!", 65536)
+	let p2 = MakeRepeated(b"BLOCK2-ZERO-COPY-PURE-LIN-022!", 65536)
+	out.AppendSlice(p0.AsSlice())
+	out.AppendSlice(p1.AsSlice())
+	out.AppendSlice(p2.AsSlice())
+	out
+}
+
+// --- Real External Interop Vectors (github.com/pierrec/lz4/v4 v4.1.33 & Apple compression_tool) ---
+
+@Test
+fun TestExternalInteropFramesAllShapes(t: ^testing.Test) {
+	// 1. Empty (0B) compressed by pierrec/lz4/v4
+	let extEmpty = DecodeHex("04224d186470b900000000055dcc02")
+	match DecompressBounded(extEmpty, 0) {
+		.Ok(dec) => t.Equal(dec.Len(), 0)
+		.Err(e) => t.Error("external empty frame failed: ${e.ToString()}")
+	}
+
+	// 2. Single byte (1B: 0x42) compressed by pierrec/lz4/v4
+	let extOne = DecodeHex("04224d186470b9010000804200000000b697f88f")
+	match DecompressBounded(extOne, 1) {
+		.Ok(dec) => {
+			t.Equal(dec.Len(), 1)
+			t.Equal(dec[0], 0x42 as U8)
+		}
+		.Err(e) => t.Error("external 1B frame failed: ${e.ToString()}")
+	}
+
+	// 3. ASCII text (285B): Fast + BlockChecksum + ContentSize + ContentChecksum AND HC Level 9
+	let asciiText = "The quick brown fox jumps over the lazy dog. LZ4 is lossless compression algorithm, providing compression speed > 500 MB/s per core, scalable with multi-cores CPU. It features an extremely fast decoder, with speed in multiple GB/s per core! The quick brown fox jumps over the lazy dog."
+	let extAsciiFast = DecodeHex("04224d187c701d01000000000000b7ed000000f94e54686520717569636b2062" +
+		"726f776e20666f78206a756d7073206f76657220746865206c617a7920646f67" +
+		"2e204c5a34206973206c6f73736c65737320636f6d7072657373696f6e20616c" +
+		"676f726974686d2c2070726f766964696e672100f3567370656564203e203530" +
+		"30204d422f732070657220636f72652c207363616c61626c652077697468206d" +
+		"756c74692d636f726573204350552e20497420666561747572657320616e2065" +
+		"787472656d656c792066617374206465636f6465722c2077697468660022696e" +
+		"460058706c6520476c002f2120f1000900f100c06865206c617a7920646f672e" +
+		"6a8fc089000000007436a96a")
+	match DecompressBounded(extAsciiFast, 285) {
+		.Ok(dec) => t.Equal(BytesToString(dec), asciiText)
+		.Err(e) => t.Error("external ASCII fast frame failed: ${e.ToString()}")
+	}
+
+	let extAsciiHC = DecodeHex("04224d186470b9e8000000f94e54686520717569636b2062726f776e20666f78" +
+		"206a756d7073206f76657220746865206c617a7920646f672e204c5a34206973" +
+		"206c6f73736c65737320636f6d7072657373696f6e20616c676f726974686d2c" +
+		"2070726f766964696e672100f0207370656564203e20353030204d422f732070" +
+		"657220636f72652c207363616c61626c652077697468206d756c74692d1a00f0" +
+		"0073204350552e2049742066656174751100f20b616e2065787472656d656c79" +
+		"2066617374206465636f6465722c3d0002660022696e460058706c6520476c00" +
+		"3f212054f1000db065206c617a7920646f672e000000007436a96a")
+	match DecompressBoundedSlice(extAsciiHC.AsSlice(), 285) {
+		.Ok(dec) => t.Equal(BytesToString(dec), asciiText)
+		.Err(e) => t.Error("external ASCII HC frame failed: ${e.ToString()}")
+	}
+
+	// 4. Highly repetitive 64 KiB zeros (306B compressed by pierrec/lz4/v4, 214:1 bomb ratio)
+	let extZeros64k = DecodeHex("04224d186c40000001000000000002170100001f000100ffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffd9000200000200b000" +
+		"00000000000000000000000000001ce8640f")
+	let expectedZeros64k = MakeZeros(65536)
+	match DecompressBounded(extZeros64k, 65536) {
+		.Ok(dec) => AssertBytesEqual(t, dec, expectedZeros64k, "external 64KiB zeros frame")
+		.Err(e) => t.Error("external 64KiB zeros frame failed: ${e.ToString()}")
+	}
+
+	// 5. Pseudo-random incompressible 64 KiB (exact pierrec/lz4/v4 uncompressed-block frame)
+	let rand64k = MakePseudoRandom(65536, 0xCAFEBABE as U32)
+	let extRand64k = List[U8].WithCapacity(65563)
+	extRand64k.AppendSlice(DecodeHex("04224d186c4000000100000000000200000180").AsSlice())
+	extRand64k.AppendSlice(rand64k.AsSlice())
+	extRand64k.AppendSlice(DecodeHex("000000003523b9c9").AsSlice())
+	match DecompressBounded(extRand64k, 65536) {
+		.Ok(dec) => AssertBytesEqual(t, dec, rand64k, "external 64KiB incompressible frame")
+		.Err(e) => t.Error("external 64KiB incompressible frame failed: ${e.ToString()}")
+	}
+
+	// 6. Multi-block 192 KiB (3 x 64 KiB blocks): Fast+BlockChecksum+ContentSize AND HC Level 9
+	let expectedMulti = MakeInteropMulti192K()
+	let extMultiFast = DecodeHex("04224d187c400000030000000000b732010000ff0f424c4f434b302d4c5a342d" +
+		"494e5445524f502d303132333435363738392d1e00ffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffc1e04f434b302d4c5a342d" +
+		"494e544552b37457fb32010000ff0f424c4f434b312d414c5048412d42455441" +
+		"2d47414d4d412d44454c5441211e00ffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffc1e04f434b312d414c5048412d424554b3" +
+		"b495d032010000ff0f424c4f434b322d5a45524f2d434f50592d505552452d4c" +
+		"494e2d303232211e00ffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffc1e04f434b322d5a45524f2d434f50596a7377c8000000" + "004ba9a2bf")
+	match DecompressBounded(extMultiFast, 196608) {
+		.Ok(dec) => AssertBytesEqual(t, dec, expectedMulti, "external 192KiB multi-block fast frame")
+		.Err(e) => t.Error("external 192KiB multi-block fast frame failed: ${e.ToString()}")
+	}
+
+	let extMultiHC = DecodeHex("04224d186440a72e010000ff10424c4f434b302d4c5a342d494e5445524f502d" +
+		"303132333435363738392d421e00ffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffc5904c5a342d494e5445522e010000ff1042" +
+		"4c4f434b312d414c5048412d424554412d47414d4d412d44454c544121421e00" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"c590414c5048412d4245542e010000ff10424c4f434b322d5a45524f2d434f50" +
+		"592d505552452d4c494e2d30323221421e00ffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffc5905a45524f2d434f5059000000" + "004ba9a2bf")
+	match DecompressBounded(extMultiHC, 196608) {
+		.Ok(dec) => AssertBytesEqual(t, dec, expectedMulti, "external 192KiB multi-block HC frame")
+		.Err(e) => t.Error("external 192KiB multi-block HC frame failed: ${e.ToString()}")
+	}
+}
+
+@Test
+fun TestExternalInteropRawBlocks(t: ^testing.Test) {
+	let asciiText = "The quick brown fox jumps over the lazy dog. LZ4 is lossless compression algorithm, providing compression speed > 500 MB/s per core, scalable with multi-cores CPU. It features an extremely fast decoder, with speed in multiple GB/s per core! The quick brown fox jumps over the lazy dog."
+
+	// pierrec/lz4/v4 raw block for ASCII text (237B -> 285B)
+	let pierrecAsciiBlk = DecodeHex("f94e54686520717569636b2062726f776e20666f78206a756d7073206f766572" +
+		"20746865206c617a7920646f672e204c5a34206973206c6f73736c6573732063" +
+		"6f6d7072657373696f6e20616c676f726974686d2c2070726f766964696e6721" +
+		"00f3567370656564203e20353030204d422f732070657220636f72652c207363" +
+		"616c61626c652077697468206d756c74692d636f726573204350552e20497420" +
+		"666561747572657320616e2065787472656d656c792066617374206465636f64" +
+		"65722c2077697468660022696e460058706c6520476c002f2120f1000900f100" +
+		"c06865206c617a7920646f672e")
+	match DecompressBlockSlice(pierrecAsciiBlk.AsSlice(), 285) {
+		.Ok(dec) => t.Equal(BytesToString(dec), asciiText)
+		.Err(e) => t.Error("pierrec raw ASCII block failed: ${e.ToString()}")
+	}
+
+	// Apple native C compression_tool (-a lz4_raw) raw block for ASCII text (278B -> 285B)
+	let appleAsciiBlk = DecodeHex("f94e54686520717569636b2062726f776e20666f78206a756d7073206f766572" +
+		"20746865206c617a7920646f672e204c5a34206973206c6f73736c6573732063" +
+		"6f6d7072657373696f6e20616c676f726974686d2c2070726f766964696e6721" +
+		"00f0207370656564203e20353030204d422f732070657220636f72652c207363" +
+		"616c61626c652077697468206d756c74692d1a00f07173204350552e20497420" +
+		"666561747572657320616e2065787472656d656c792066617374206465636f64" +
+		"65722c207769746820737065656420696e206d756c7469706c652047422f7320" +
+		"70657220636f7265212054686520717569636b2062726f776e20666f78206a75" +
+		"6d7073206f76657220746865206c617a7920646f672e")
+	match DecompressBlockSlice(appleAsciiBlk.AsSlice(), 285) {
+		.Ok(dec) => t.Equal(BytesToString(dec), asciiText)
+		.Err(e) => t.Error("apple compression_tool raw ASCII block failed: ${e.ToString()}")
+	}
+
+	// pierrec/lz4/v4 raw block for 64 KiB zeros (279B -> 65536B, 235:1 ratio)
+	let pierrecZerosBlk = DecodeHex("1f000100ffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+		"ffffffffd9000200000200b00000000000000000000000")
+	match DecompressBlock(pierrecZerosBlk, 65536) {
+		.Ok(dec) => AssertBytesEqual(t, dec, MakeZeros(65536), "pierrec raw 64KiB zeros block")
+		.Err(e) => t.Error("pierrec raw 64KiB zeros block failed: ${e.ToString()}")
+	}
+
+	// pierrec/lz4/v4 raw block for 256B incompressible pseudo-random data
+	let rand256 = MakePseudoRandom(256, 0x13579BDF as U32)
+	let pierrecRandBlk = DecodeHex("f0f1e9313d8efe45db694605ae2eb66a37340333b5f5092a7ad3992f2a5c177f" +
+		"daf864d81aa84f956987da0af83fbe2a7363c45750e1458ddf9d2cb08d79f6ec" +
+		"c78939a607bd7f2e89a5e2a16c7daa4d1db3a8955a99dff2061736927e8c10c6" +
+		"b734c49c0073dac3fcf2cdfa204aed951cf7499adc5dee79949afb9727ca140a" +
+		"420fa5729040f5636a562101c17835887ecf33a1d0b76c99d690f20596b2f59e" +
+		"66224c5d5f44f3992684f2552f4593a4c1a5889e0d7fe3d022a363922fbd8f55" +
+		"e7ab84b833c0aadee3b6f6920297f9883fc14b590e3e85d335471f9117fb93fa" +
+		"699334d55ac73f26a862f6e9916a29aa7bdd44821f9606fdaacaf8cfb408dea9" + "25db")
+	match DecompressBlock(pierrecRandBlk, 256) {
+		.Ok(dec) => AssertBytesEqual(t, dec, rand256, "pierrec raw 256B random block")
+		.Err(e) => t.Error("pierrec raw 256B random block failed: ${e.ToString()}")
+	}
+}
+
+// --- Decompression Bomb & Adversarial Fail-Closed Hardening Tests ---
+
+@Test
+fun TestDecompressionBombPreAllocRejection(t: ^testing.Test) {
+	// 1. Tiny 64 KiB zeros bomb (no declared content size)
+	let zeros64k = MakeZeros(65536)
+	let bombFrame = CompressWithOptionsSlice(zeros64k.AsSlice(), FrameOptions{
+		blockMaxSize: .Size64KB
+		blockChecksum: false
+		contentChecksum: false
+		contentSize: false
+	})
+	t.Assert(bombFrame.Len() < 400)
+
+	// Must fail closed before allocating when limit is 0, 1, 1024, or 65535
+	let limits: List[I64] = [0, 1, 1024, 65535]
+	for lim in limits {
+		match DecompressBounded(bombFrame, lim) {
+			.Ok(_) => t.Error("bomb frame unexpectedly succeeded at limit ${lim}")
+			.Err(e) => t.Assert(e.kind == .OutputTooLarge)
+		}
+		match DecompressBoundedSlice(bombFrame.AsSlice(), lim) {
+			.Ok(_) => t.Error("bomb frame slice unexpectedly succeeded at limit ${lim}")
+			.Err(e) => t.Assert(e.kind == .OutputTooLarge)
+		}
+	}
+	match DecompressBounded(bombFrame, 65536) {
+		.Ok(dec) => t.Equal(dec.Len(), 65536)
+		.Err(e) => t.Error("exact 65536 limit failed: ${e.ToString()}")
+	}
+
+	// 2. Synthesized 16 MiB (256 x 64 KiB) zeros bomb with NO declared content size (~70 KB wire -> 16 MiB output)
+	let oneZeroBlock = CompressBlock(zeros64k)
+	let hugeBomb = List[U8].WithCapacity(16 + 256 * (4 + oneZeroBlock.Len()))
+	WriteU32LE(hugeBomb, 0x184D2204 as U32)
+	let descStart = hugeBomb.Len()
+	hugeBomb.Push(0x60 as U8) // version 01, B.Indep=1, no ContentSize, no checksum
+	hugeBomb.Push(0x40 as U8) // 64KB max block size
+	let hc = ((XxHash32Range(hugeBomb, descStart, hugeBomb.Len(), 0 as U32) >> 8) & (0xFF as U32)) as U8
+	hugeBomb.Push(hc)
+	var blkIdx: I64 = 0
+	for blkIdx < 256 {
+		WriteU32LE(hugeBomb, oneZeroBlock.Len() as U32)
+		hugeBomb.AppendSlice(oneZeroBlock.AsSlice())
+		blkIdx += 1
+	}
+	WriteU32LE(hugeBomb, 0 as U32)
+
+	match DecompressBounded(hugeBomb, 1024) {
+		.Ok(_) => t.Error("16 MiB bomb unexpectedly succeeded at limit 1024")
+		.Err(e) => t.Assert(e.kind == .OutputTooLarge)
+	}
+	match DecompressWithLimitSlice(hugeBomb.AsSlice(), 65536) {
+		.Ok(_) => t.Error("16 MiB bomb unexpectedly succeeded at limit 65536 (should fail on block 2)")
+		.Err(e) => t.Assert(e.kind == .OutputTooLarge)
+	}
+
+	// 3. Declared 10 GiB content size in 19-byte frame must fail closed before block decoding
+	let giantDeclared: List[U8] = []
+	WriteU32LE(giantDeclared, 0x184D2204 as U32)
+	let gdStart = giantDeclared.Len()
+	giantDeclared.Push(0x68 as U8)
+	giantDeclared.Push(0x70 as U8)
+	WriteU64LE(giantDeclared, 10737418240 as U64) // 10 GiB
+	let gdHc = ((XxHash32Range(giantDeclared, gdStart, giantDeclared.Len(), 0 as U32) >> 8) & (0xFF as U32)) as U8
+	giantDeclared.Push(gdHc)
+	WriteU32LE(giantDeclared, 0 as U32)
+	match DecompressBounded(giantDeclared, 1048576) {
+		.Ok(_) => t.Error("10 GiB declared frame unexpectedly succeeded")
+		.Err(e) => t.Assert(e.kind == .OutputTooLarge)
+	}
+
+	// 4. Raw block 0xFF-flood match-length bomb (tiny block claiming massive expansion)
+	let ffMatchBomb: List[U8] = [0x1F as U8, b'A', 0x01 as U8, 0x00 as U8]
+	var k: I64 = 0
+	for k < 64 {
+		ffMatchBomb.Push(0xFF as U8)
+		k += 1
+	}
+	ffMatchBomb.Push(0x00 as U8)
+	match DecompressBlock(ffMatchBomb, 512) {
+		.Ok(_) => t.Error("0xFF match bomb unexpectedly succeeded at limit 512")
+		.Err(e) => t.Assert(e.kind == .OutputTooLarge)
+	}
+
+	// 5. Raw block 0xFF-flood literal-length bomb
+	let ffLitBomb: List[U8] = [0xF0 as U8]
+	k = 0
+	for k < 64 {
+		ffLitBomb.Push(0xFF as U8)
+		k += 1
+	}
+	ffLitBomb.Push(0x00 as U8)
+	match DecompressBlock(ffLitBomb, 512) {
+		.Ok(_) => t.Error("0xFF literal bomb unexpectedly succeeded at limit 512")
+		.Err(e) => t.Assert(e.kind == .OutputTooLarge)
+	}
+}
+
+@Test
+fun TestAdversarialCorruptFramesFailClosed(t: ^testing.Test) {
+	// 1. Independent block frame (B.Indep = 1) attempting cross-block match reference -> InvalidOffset
+	let indepCross: List[U8] = []
+	WriteU32LE(indepCross, 0x184D2204 as U32)
+	let descStart = indepCross.Len()
+	indepCross.Push(0x60 as U8) // B.Indep = 1
+	indepCross.Push(0x40 as U8) // 64KB
+	let hc = ((XxHash32Range(indepCross, descStart, indepCross.Len(), 0 as U32) >> 8) & (0xFF as U32)) as U8
+	indepCross.Push(hc)
+	// Block 1: uncompressed "HelloWorld"
+	WriteU32LE(indepCross, (10 as U32) | (0x80000000 as U32))
+	indepCross.AppendSlice(b"HelloWorld")
+	// Block 2: tries to copy offset=10 from Block 1 (forbidden when B.Indep = 1!)
+	let badBlk2: List[U8] = [0x06 as U8, 0x0A as U8, 0x00 as U8, 0x10 as U8, b'!']
+	WriteU32LE(indepCross, badBlk2.Len() as U32)
+	indepCross.AppendSlice(badBlk2.AsSlice())
+	WriteU32LE(indepCross, 0 as U32)
+	match DecompressBounded(indepCross, 1024) {
+		.Ok(_) => t.Error("cross-block offset in B.Indep=1 frame unexpectedly succeeded")
+		.Err(e) => t.Assert(e.kind == .InvalidOffset)
+	}
+
+	// 2. Skippable frame with 0xFFFFFFFF claimed payload size -> UnexpectedEof (no overflow/OOM)
+	let badSkip: List[U8] = []
+	WriteU32LE(badSkip, 0x184D2A5F as U32)
+	WriteU32LE(badSkip, 0xFFFFFFFF as U32)
+	match DecompressBounded(badSkip, 1024) {
+		.Ok(_) => t.Error("oversized skippable frame unexpectedly succeeded")
+		.Err(e) => t.Assert(e.kind == .UnexpectedEof)
+	}
+
+	// 3. BD reserved bits (high bit 0x80 and low nibble 0x0F) -> MalformedHeader
+	let badBdHigh: List[U8] = [
+		0x04 as U8, 0x22 as U8, 0x4D as U8, 0x18 as U8, 0x60 as U8, 0xF0 as U8, 0x00 as U8,
+	]
+	match DecompressBounded(badBdHigh, 1024) {
+		.Ok(_) => t.Error("BD high reserved bit unexpectedly succeeded")
+		.Err(e) => t.Assert(e.kind == .MalformedHeader)
+	}
+	let badBdLow: List[U8] = [
+		0x04 as U8, 0x22 as U8, 0x4D as U8, 0x18 as U8, 0x60 as U8, 0x41 as U8, 0x00 as U8,
+	]
+	match DecompressBounded(badBdLow, 1024) {
+		.Ok(_) => t.Error("BD low reserved bit unexpectedly succeeded")
+		.Err(e) => t.Assert(e.kind == .MalformedHeader)
+	}
+
+	// 4. Trailing garbage bytes after a valid frame -> UnexpectedEof / InvalidMagic
+	let validFrame = Compress(BytesFromString("clean frame payload"))
+	let withGarbage = BytesFromSlice(validFrame.AsSlice())
+	withGarbage.Push(0xDE as U8)
+	withGarbage.Push(0xAD as U8)
+	match DecompressBounded(withGarbage, 1024) {
+		.Ok(_) => t.Error("trailing 2-byte garbage unexpectedly succeeded")
+		.Err(e) => t.Assert(e.kind == .UnexpectedEof)
+	}
+	withGarbage.Push(0xBE as U8)
+	withGarbage.Push(0xEF as U8)
+	match DecompressBounded(withGarbage, 1024) {
+		.Ok(_) => t.Error("trailing 4-byte invalid magic unexpectedly succeeded")
+		.Err(e) => t.Assert(e.kind == .InvalidMagic)
+	}
+
+	// 5. Flip every single byte of a checksummed frame (all bytes must trigger fail-closed error!)
+	let payload = MakeRepeated(b"bit-flip-hardening-lz4-", 256)
+	let fullFrame = CompressWithOptionsSlice(payload.AsSlice(), FrameOptions{
+		blockMaxSize: .Size64KB
+		blockChecksum: true
+		contentChecksum: true
+		contentSize: true
+	})
+	var idx: I64 = 0
+	for idx < fullFrame.Len() {
+		let mutated = BytesFromSlice(fullFrame.AsSlice())
+		mutated.Set(idx, mutated[idx] ^ (0x01 as U8))
+		match DecompressBounded(mutated, 1024) {
+			.Ok(_) => t.Error("bit-flip at byte ${idx} unexpectedly decoded without error")
+			.Err(_) => {}
+		}
+		idx += 1
+	}
+}

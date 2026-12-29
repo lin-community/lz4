@@ -8,7 +8,7 @@ Pure-Lin, zero-dependency LZ4 block and frame compression library with built-in 
 
 ```toml
 [dependencies]
-"lin-community/lz4" = "0.1.3"
+"lin-community/lz4" = "0.1.4"
 ```
 
 ```bash
@@ -18,13 +18,13 @@ lin fetch
 ## Features
 
 - **LZ4 Block Format**: `CompressBlock`, `DecompressBlock`, `CompressBlockBound`, and slice helpers (`CompressBlockSlice`, `DecompressBlockSlice`), following official LZ4 block rules (4-byte minimum match, last-literals rule, overlapping RLE match copy, strict bounds & overflow checks).
-- **Standard LZ4 Frame Format (v1.6.x)**: `Compress`, `CompressWithOptions`, `Decompress`, `DecompressWithLimit`, and slice helpers (`CompressSlice`, `DecompressSlice`), supporting:
+- **Standard LZ4 Frame Format (v1.6.x)**: `Compress`, `CompressWithOptions`, `Decompress`, `DecompressBounded`, `DecompressWithLimit`, and slice helpers (`CompressSlice`, `CompressWithOptionsSlice`, `DecompressSlice`, `DecompressBoundedSlice`, `DecompressWithLimitSlice`), supporting:
   - Magic number `0x184D2204`, FLG/BD/header checksum (`xxHash32`)
   - Configurable block max sizes (`64KB`, `256KB`, `1MB`, `4MB`)
   - Automatic uncompressed block fallback (`0x80000000` flag) for incompressible chunks
   - Optional per-block checksums, content size, and default content checksum
   - Independent and linked (dependent) blocks, concatenated frames, and skippable frames (`0x184D2A50..0x184D2A5F`)
-  - **Untrusted input**: `Decompress` uses `I64.Max` as its output limit (unbounded expansion); use `DecompressWithLimit(src, maxBytes)` when decoding untrusted frames.
+  - **Untrusted input**: `Decompress` uses `I64.Max` as its output limit (unbounded expansion); use `DecompressBounded(src, maxOutputBytes)` / `DecompressWithLimit(src, maxOutputSize)` when decoding untrusted frames — both validate headers and scan blocks before allocating output memory.
 - **Pure-Lin xxHash32**: `XxHash32`, `XxHash32Slice`, `XxHash32String`, and streaming `XxHash32Hasher` (with overflow-free unaligned `U32` loads in `ReadU32LEPtr`).
 - **Zero external dependencies**: Pure Lin standard library only.
 - **Zero-copy hot paths**: `@NoGC` block compress/decompress and xxHash32 kernels operate directly on raw bytes; `*Slice` entry points avoid `List`/`String` intermediate copies, frame compression writes blocks directly into the output buffer, and the block hash table lives on the stack (`.rodata`-free, no per-call heap table allocation).

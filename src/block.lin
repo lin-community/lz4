@@ -506,7 +506,9 @@ fun DecompressBlockIntoSlices(
 }
 
 /// Decompresses a raw LZ4 block slice `src` with an upper bound `maxOutputSize` on output bytes.
-fun DecompressBlockSlice(src: Slice[U8], maxOutputSize: I64) -> List[U8] ! Lz4Error {
+///
+/// Fails closed before allocating output storage if the block is malformed or would exceed `maxOutputSize`.
+pub fun DecompressBlockSlice(src: Slice[U8], maxOutputSize: I64) -> List[U8] ! Lz4Error {
 	if maxOutputSize < 0 {
 		return .Err(Lz4Error.New(.InvalidArgument, "lz4: negative maxOutputSize"))
 	}

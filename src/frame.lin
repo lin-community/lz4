@@ -139,7 +139,8 @@ fun AppendFrameBlock(out: List[U8], sp: *U8, tp: *I64, pos: I64, chunkLen: I64, 
 	}
 }
 
-fun CompressWithOptionsSlice(src: Slice[U8], opts: FrameOptions) -> List[U8] {
+/// Compresses a read-only byte slice `src` into a standard LZ4 frame using `opts`.
+pub fun CompressWithOptionsSlice(src: Slice[U8], opts: FrameOptions) -> List[U8] {
 	let maxBlock = opts.blockMaxSize.Bytes()
 	let totalLen = src.Len()
 	let blockCount = if totalLen == 0 {
@@ -252,8 +253,12 @@ fun BlockMaxSizeFromBd(bd: U8) -> I64 ! Lz4Error {
 	.Err(Lz4Error.New(.MalformedHeader, "lz4: invalid block max size identifier in BD byte"))
 }
 
-/// Decompresses one or more concatenated standard LZ4 frames from a slice, enforcing `maxOutputSize`.
-fun DecompressWithLimitSlice(src: Slice[U8], maxOutputSize: I64) -> List[U8] ! Lz4Error {
+/// Decompresses one or more concatenated standard LZ4 frames (and skippable frames)
+/// from a read-only slice `src`, enforcing a maximum total output size of `maxOutputSize` bytes.
+///
+/// Fails closed before allocating output buffers when headers are invalid, declared content
+/// sizes exceed `maxOutputSize`, or a compressed block would expand past `maxOutputSize`.
+pub fun DecompressWithLimitSlice(src: Slice[U8], maxOutputSize: I64) -> List[U8] ! Lz4Error {
 	if maxOutputSize < 0 {
 		return .Err(Lz4Error.New(.InvalidArgument, "lz4: negative maxOutputSize"))
 	}
@@ -262,17 +267,8 @@ fun DecompressWithLimitSlice(src: Slice[U8], maxOutputSize: I64) -> List[U8] ! L
 		return .Err(Lz4Error.New(.UnexpectedEof, "lz4: input shorter than 4-byte frame magic"))
 	}
 
-	let est = if srcLen > (9223372036854775807 - 64) / 2 {
-		9223372036854775807
-	} else {
-		srcLen * 2 + 64
-	}
-	let initialCap = if est < maxOutputSize {
-		est
-	} else {
-		maxOutputSize
-	}
-	let out = List[U8].WithCapacity(initialCap)
+	// Defer output allocation until after frame/block headers and exact block sizes are validated.
+	let out: List[U8] = []
 	var pos: I64 = 0
 
 	for pos < srcLen {
@@ -456,6 +452,18 @@ fun DecompressWithLimitSlice(src: Slice[U8], maxOutputSize: I64) -> List[U8] ! L
 /// from `src`, enforcing a maximum total output size of `maxOutputSize` bytes.
 pub fun DecompressWithLimit(src: List[U8], maxOutputSize: I64) -> List[U8] ! Lz4Error {
 	DecompressWithLimitSlice(src.AsSlice(), maxOutputSize)
+}
+
+/// Decompresses one or more concatenated standard LZ4 frames (and skippable frames)
+/// from `src`, failing closed before allocating if output would exceed `maxOutputBytes`.
+pub fun DecompressBounded(src: List[U8], maxOutputBytes: I64) -> List[U8] ! Lz4Error {
+	DecompressWithLimitSlice(src.AsSlice(), maxOutputBytes)
+}
+
+/// Decompresses one or more concatenated standard LZ4 frames (and skippable frames)
+/// from a read-only byte slice `src`, failing closed before allocating if output would exceed `maxOutputBytes`.
+pub fun DecompressBoundedSlice(src: Slice[U8], maxOutputBytes: I64) -> List[U8] ! Lz4Error {
+	DecompressWithLimitSlice(src, maxOutputBytes)
 }
 
 /// Decompresses one or more concatenated standard LZ4 frames from `src`.
