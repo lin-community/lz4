@@ -865,3 +865,39 @@ fun TestSliceEntryPointsPeriodicOverlapAndEmptyBoundaries(t: ^testing.Test) {
 		}
 	}
 }
+
+@Test
+fun TestBlockWildCopyTailAndOverlapMargins(t: ^testing.Test) {
+	// Exercise every short overlap offset 1..20 across exact maxOutputSize and slack sizes
+	// to verify zero OOB around 16-byte/48-byte wild-copy tail guards.
+	var period: I64 = 1
+	for period <= 20 {
+		let pat = List[U8].WithCapacity(period)
+		var k: I64 = 0
+		for k < period {
+			pat.Push((65 + k) as U8)
+			k += 1
+		}
+		let sizes: List[I64] = [17, 32, 47, 48, 49, 64, 65, 128, 300, 1025]
+		for sz in sizes {
+			let src = List[U8].WithCapacity(sz)
+			var i: I64 = 0
+			for i < sz {
+				src.Push(pat[i % period])
+				i += 1
+			}
+			let blk = CompressBlockSlice(src.AsSlice())
+			// Exact limit (zero extra slack)
+			match DecompressBlockSlice(blk.AsSlice(), sz) {
+				.Ok(dec) => AssertBytesEqual(t, dec, src, "exact limit period=${period} sz=${sz}")
+				.Err(e) => t.Error("period=${period} sz=${sz} failed: ${e.ToString()}")
+			}
+			// Limit one byte too small must fail closed with OutputTooLarge
+			match DecompressBlockSlice(blk.AsSlice(), sz - 1) {
+				.Ok(_) => t.Error("expected OutputTooLarge for period=${period} sz=${sz}")
+				.Err(e) => t.Assert(e.kind == .OutputTooLarge)
+			}
+		}
+		period += 1
+	}
+}

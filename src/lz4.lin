@@ -88,26 +88,38 @@ pub fun BytesToString(data: List[U8]) -> String {
 }
 
 /// Reads a little-endian `U16` from raw pointer `p` at byte offset `off` (`@NoGC`).
-@NoGC
-@Inline
-fun ReadU16LEPtr(p: *U8, off: I64) -> I64 {
-	// SAFETY: caller guarantees p is valid and off..off+2 lies within the pinned buffer.
-	unsafe {
-		(p[off] as I64) | ((p[off + 1] as I64) << 8)
+@When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64 || BuildTarget.ARCH == .Wasm32) {
+	@NoGC
+	@Inline
+	fun ReadU16LEPtr(p: *U8, off: I64) -> I64 {
+		// SAFETY: caller guarantees p is valid and off..off+2 lies within the pinned buffer.
+		// X86_64, AArch64, and Wasm32 natively support unaligned little-endian scalar loads.
+		unsafe ((p + off) as *U16)[0] as I64
+	}
+}
+
+@When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64 && BuildTarget.ARCH != .Wasm32) {
+	@NoGC
+	@Inline
+	fun ReadU16LEPtr(p: *U8, off: I64) -> I64 {
+		// SAFETY: caller guarantees p is valid and off..off+2 lies within the pinned buffer.
+		unsafe {
+			(p[off] as I64) | ((p[off + 1] as I64) << 8)
+		}
 	}
 }
 
 /// Reads a little-endian `U32` from raw pointer `p` at byte offset `off` (`@NoGC`).
-@When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64) {
+@When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64 || BuildTarget.ARCH == .Wasm32) {
 	@NoGC
 	@Inline
 	fun ReadU32LEPtr(p: *U8, off: I64) -> U32 {
 		// SAFETY: caller guarantees p is valid and off..off+4 lies within the pinned buffer.
-		unsafe mem.ReadUnaligned[U32]((p + off) as *U32)
+		unsafe ((p + off) as *U32)[0]
 	}
 }
 
-@When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64) {
+@When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64 && BuildTarget.ARCH != .Wasm32) {
 	@NoGC
 	@Inline
 	fun ReadU32LEPtr(p: *U8, off: I64) -> U32 {
@@ -119,6 +131,41 @@ fun ReadU16LEPtr(p: *U8, off: I64) -> I64 {
 			let b3 = p[off + 3] as U32
 			b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
 		}
+	}
+}
+
+/// Reads an unaligned `U64` from raw pointer `p` (`@NoGC`).
+@When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64 || BuildTarget.ARCH == .Wasm32) {
+	@NoGC
+	@Inline
+	fun ReadU64UnalignedPtr(p: *U8) -> U64 {
+		// SAFETY: caller guarantees p..p+8 lies within the pinned buffer.
+		unsafe (p as *U64)[0]
+	}
+
+	@NoGC
+	@Inline
+	fun WriteU64UnalignedPtr(p: *U8, v: U64) {
+		// SAFETY: caller guarantees p..p+8 lies within the pinned buffer.
+		unsafe {
+			(p as *U64)[0] = v
+		}
+	}
+}
+
+@When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64 && BuildTarget.ARCH != .Wasm32) {
+	@NoGC
+	@Inline
+	fun ReadU64UnalignedPtr(p: *U8) -> U64 {
+		// SAFETY: caller guarantees p..p+8 lies within the pinned buffer.
+		unsafe mem.ReadUnaligned[U64](p as *U64)
+	}
+
+	@NoGC
+	@Inline
+	fun WriteU64UnalignedPtr(p: *U8, v: U64) {
+		// SAFETY: caller guarantees p..p+8 lies within the pinned buffer.
+		unsafe mem.WriteUnaligned[U64](p as *U64, v)
 	}
 }
 
