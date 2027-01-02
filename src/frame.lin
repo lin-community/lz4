@@ -69,7 +69,7 @@ def FrameOptions {
 }
 
 /// Compresses one frame block directly into `out`, avoiding a temporary compressed buffer copy.
-fun AppendFrameBlock(out: List[U8], sp: *U8, tp: *I64, pos: I64, chunkLen: I64, blockChecksum: Bool) {
+fun AppendFrameBlock(out: List[U8], sp: *U8, tp: *I32, pos: I64, chunkLen: I64, blockChecksum: Bool) {
 	let headerPos = out.Len()
 	out.Reserve(4)
 	// SAFETY: Reserve(4) guarantees capacity for the 4-byte block size header overwritten before return.
@@ -190,7 +190,7 @@ pub fun CompressWithOptionsSlice(src: Slice[U8], opts: FrameOptions) -> List[U8]
 	// 3. Data Blocks (compressed directly into `out` with a reusable stack hash table)
 	if totalLen > 0 {
 		// SAFETY: POD hash table cleared/initialized before lookup inside CompressBlockKernel.
-		let table: Array[I64, LZ4_HASH_SIZE] = unsafe { mem.Uninit[Array[I64, 4096]]() }
+		let table: Array[I32, LZ4_HASH_SIZE] = unsafe { mem.Uninit[Array[I32, 4096]]() }
 		fixed (src) {
 			// SAFETY: src is pinned by fixed and table lives on the stack for all AppendFrameBlock calls.
 			unsafe {

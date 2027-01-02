@@ -1,0 +1,283 @@
+//! Zero-GC inline LZ4 literal/match copy primitives and interior fast-path decode loop.
+
+import core.mem as mem
+import core.simd as simd
+
+const DECODE_OK: I64 = 0
+const DECODE_NEED_GROW: I64 = 1
+const DECODE_ERR_EOF: I64 = -1
+const DECODE_ERR_TOO_LARGE: I64 = -2
+const DECODE_ERR_MALFORMED: I64 = -3
+const DECODE_ERR_INVALID_OFFSET: I64 = -4
+
+struct DecodeProgress {
+	status: I64
+	ip: I64
+	produced: I64
+	neededOut: I64
+}
+
+struct FastLoopResult {
+	ip: I64
+	dstPos: I64
+	err: I64
+}
+
+/// Copies exactly `len` non-overlapping bytes using inline 16B/8B chunks + tail bytes.
+@NoGC
+@Inline
+fun CopyNonOverlapInline(dst: *U8, src: *U8, len: I64) {
+	// SAFETY: caller guarantees dst[0..len) and src[0..len) are valid and non-overlapping.
+	unsafe {
+		var c: I64 = 0
+		for c + 16 <= len {
+			simd.U8x16.Load(src + c).Store(dst + c)
+			c += 16
+		}
+		if c + 8 <= len {
+			WriteU64UnalignedPtr(dst + c, ReadU64UnalignedPtr(src + c))
+			c += 8
+		}
+		for c < len {
+			dst[c] = src[c]
+			c += 1
+		}
+	}
+}
+
+/// Copies an LZ4 match of `matchLen` bytes from `dst + dstPos - offset` to `dst + dstPos`,
+/// strictly bounded within `dst[0..dstCap)` with zero OOB.
+@NoGC
+@Inline
+fun CopyMatchSafe(dst: *U8, dstPos: I64, offset: I64, matchLen: I64, dstCap: I64) {
+	// SAFETY: caller guarantees 0 <= dstPos - offset, dstPos + matchLen <= dstCap.
+	unsafe {
+		let matchStart = dstPos - offset
+		if offset >= 16 {
+			if dstPos + matchLen + 16 <= dstCap {
+				var c: I64 = 0
+				for c < matchLen {
+					simd.U8x16.Load(dst + matchStart + c).Store(dst + dstPos + c)
+					c += 16
+				}
+			} else {
+				var c: I64 = 0
+				for c + 16 <= matchLen {
+					simd.U8x16.Load(dst + matchStart + c).Store(dst + dstPos + c)
+					c += 16
+				}
+				if c + 8 <= matchLen {
+					WriteU64UnalignedPtr(dst + dstPos + c, ReadU64UnalignedPtr(dst + matchStart + c))
+					c += 8
+				}
+				for c < matchLen {
+					dst[dstPos + c] = dst[matchStart + c]
+					c += 1
+				}
+			}
+		} else if offset >= 8 {
+			if dstPos + matchLen + 8 <= dstCap {
+				var c: I64 = 0
+				for c < matchLen {
+					WriteU64UnalignedPtr(dst + dstPos + c, ReadU64UnalignedPtr(dst + matchStart + c))
+					c += 8
+				}
+			} else {
+				var c: I64 = 0
+				for c + 8 <= matchLen {
+					WriteU64UnalignedPtr(dst + dstPos + c, ReadU64UnalignedPtr(dst + matchStart + c))
+					c += 8
+				}
+				for c < matchLen {
+					dst[dstPos + c] = dst[matchStart + c]
+					c += 1
+				}
+			}
+		} else if offset == 1 {
+			let b = dst[matchStart]
+			if matchLen >= 256 {
+				mem.Set(dst + dstPos, b, matchLen)
+			} else {
+				let v = simd.U8x16.Splat(b)
+				var c: I64 = 0
+				for c + 16 <= matchLen {
+					v.Store(dst + dstPos + c)
+					c += 16
+				}
+				for c < matchLen {
+					dst[dstPos + c] = b
+					c += 1
+				}
+			}
+		} else {
+			// Overlapping short-period copy (offset in 2..7): build period up to >= 16 then vectorize.
+			var c: I64 = 0
+			let first = if matchLen < 16 { matchLen } else { 16 }
+			for c < first {
+				dst[dstPos + c] = dst[matchStart + c]
+				c += 1
+			}
+			if c < matchLen {
+				var period = offset
+				for period < 16 && period + offset <= c {
+					period += offset
+				}
+				if period >= 16 {
+					for c + 16 <= matchLen {
+						simd.U8x16.Load(dst + dstPos + c - period).Store(dst + dstPos + c)
+						c += 16
+					}
+				} else if period >= 8 {
+					for c + 8 <= matchLen {
+						WriteU64UnalignedPtr(dst + dstPos + c, ReadU64UnalignedPtr(dst + dstPos + c - period))
+						c += 8
+					}
+				}
+				for c < matchLen {
+					dst[dstPos + c] = dst[matchStart + c]
+					c += 1
+				}
+			}
+		}
+	}
+}
+
+/// Lean `@NoGC` leaf fast-path loop for all interior LZ4 tokens (including `litLen >= 15` and `mlCode >= 15`).
+/// Runs uninterrupted from start to within 18 bytes of `end` or 48 bytes of `effectiveDstCap` using
+/// inline 16-byte SIMD / 8-byte unaligned wild-copies with strict bounds checks.
+@NoGC
+fun DecodeFastInterior(
+	src: *U8,
+	ipIn: I64,
+	end: I64,
+	dst: *U8,
+	dstPosIn: I64,
+	effectiveDstCap: I64,
+	historyFloor: I64,
+) -> FastLoopResult {
+	// SAFETY: caller pins src (0..end) and dst (0..effectiveDstCap); every wild-copy checks strict 16B/24B margins.
+	unsafe {
+		var ip = ipIn
+		var dp = dstPosIn
+		let fastSrcEnd = end - 18
+		let fastDstEnd = effectiveDstCap - 48
+		for ip < fastSrcEnd && dp < fastDstEnd {
+			let tokenIp = ip
+			let token = src[ip] as I64
+			ip += 1
+			var litLen = token >> 4
+			let mlCode = token & 0x0F
+
+			if litLen == 15 {
+				for true {
+					if ip >= fastSrcEnd {
+						return FastLoopResult{ ip: tokenIp; dstPos: dp; err: 0 }
+					}
+					let extra = src[ip] as I64
+					ip += 1
+					litLen += extra
+					if extra != 255 {
+						break
+					}
+				}
+				if litLen > fastSrcEnd - ip || litLen > fastDstEnd - dp {
+					return FastLoopResult{ ip: tokenIp; dstPos: dp; err: 0 }
+				}
+				var c: I64 = 0
+				for c < litLen {
+					simd.U8x16.Load(src + ip + c).Store(dst + dp + c)
+					c += 16
+				}
+			} else {
+				// 0..14 bytes: single 16-byte wild-copy (end - ip >= 18, effectiveDstCap - dp >= 49).
+				simd.U8x16.Load(src + ip).Store(dst + dp)
+			}
+			ip += litLen
+			dp += litLen
+
+			let offset = ReadU16LEPtr(src, ip)
+			ip += 2
+			let matchStart = dp - offset
+			if offset == 0 || matchStart < historyFloor {
+				return FastLoopResult{ ip: ip; dstPos: dp; err: DECODE_ERR_INVALID_OFFSET }
+			}
+
+			var matchLen = mlCode + LZ4_MIN_MATCH
+			if mlCode == 15 {
+				for true {
+					if ip >= fastSrcEnd {
+						return FastLoopResult{ ip: tokenIp; dstPos: dp - litLen; err: 0 }
+					}
+					let extra = src[ip] as I64
+					ip += 1
+					matchLen += extra
+					if extra != 255 {
+						break
+					}
+				}
+				if matchLen > effectiveDstCap - dp - 32 {
+					return FastLoopResult{ ip: tokenIp; dstPos: dp - litLen; err: 0 }
+				}
+				let mSrc = dst + matchStart
+				let mDst = dst + dp
+				if offset >= 16 {
+					var c: I64 = 0
+					for c < matchLen {
+						simd.U8x16.Load(mSrc + c).Store(mDst + c)
+						c += 16
+					}
+				} else if offset >= 8 {
+					var c: I64 = 0
+					for c < matchLen {
+						WriteU64UnalignedPtr(mDst + c, ReadU64UnalignedPtr(mSrc + c))
+						c += 8
+					}
+				} else if offset == 1 {
+					let b = mSrc[0]
+					let v = simd.U8x16.Splat(b)
+					var c: I64 = 0
+					for c < matchLen {
+						v.Store(mDst + c)
+						c += 16
+					}
+				} else {
+					CopyMatchSafe(dst, dp, offset, matchLen, effectiveDstCap)
+				}
+				dp += matchLen
+				continue
+			}
+
+			let mSrc = dst + matchStart
+			let mDst = dst + dp
+			if offset >= 16 {
+				simd.U8x16.Load(mSrc).Store(mDst)
+				if matchLen > 16 {
+					WriteU64UnalignedPtr(mDst + 16, ReadU64UnalignedPtr(mSrc + 16))
+				}
+			} else if offset >= 8 {
+				WriteU64UnalignedPtr(mDst, ReadU64UnalignedPtr(mSrc))
+				if matchLen > 8 {
+					WriteU64UnalignedPtr(mDst + 8, ReadU64UnalignedPtr(mSrc + 8))
+					if matchLen > 16 {
+						WriteU64UnalignedPtr(mDst + 16, ReadU64UnalignedPtr(mSrc + 16))
+					}
+				}
+			} else if offset == 1 {
+				let b = mSrc[0]
+				simd.U8x16.Splat(b).Store(mDst)
+				if matchLen > 16 {
+					mDst[16] = b
+					mDst[17] = b
+				}
+			} else {
+				var c: I64 = 0
+				for c < matchLen {
+					mDst[c] = mSrc[c]
+					c += 1
+				}
+			}
+			dp += matchLen
+		}
+		FastLoopResult{ ip: ip; dstPos: dp; err: 0 }
+	}
+}

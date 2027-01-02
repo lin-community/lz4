@@ -1,5 +1,7 @@
 //! Pure-Lin implementation of xxHash32 (used by LZ4 Frame header and content checksums).
 
+import core.simd as simd
+
 const XXH_PRIME32_1: U32 = 2654435761 as U32
 const XXH_PRIME32_2: U32 = 2246822519 as U32
 const XXH_PRIME32_3: U32 = 3266489917 as U32
@@ -42,12 +44,15 @@ fun XxHash32Kernel(p: *U8, length: I64, seed: U32) -> U32 {
 			var v2 = seed + XXH_PRIME32_2
 			var v3 = seed
 			var v4 = seed - XXH_PRIME32_1
+			let tmp: Array[U32, 4] = Array.Zero()
+			let tp = tmp.AsPtr() as *U8
 			let limit = length - 16
 			for off <= limit {
-				v1 = XxhRound(v1, ReadU32LEPtr(p, off))
-				v2 = XxhRound(v2, ReadU32LEPtr(p, off + 4))
-				v3 = XxhRound(v3, ReadU32LEPtr(p, off + 8))
-				v4 = XxhRound(v4, ReadU32LEPtr(p, off + 12))
+				simd.U8x16.Load(p + off).Store(tp)
+				v1 = XxhRound(v1, tmp[0])
+				v2 = XxhRound(v2, tmp[1])
+				v3 = XxhRound(v3, tmp[2])
+				v4 = XxhRound(v4, tmp[3])
 				off += 16
 			}
 			h32 = XxhRotl32(v1, 1 as U32) + XxhRotl32(v2, 7 as U32) + XxhRotl32(v3, 12 as U32) + XxhRotl32(v4, 18 as U32)
@@ -121,12 +126,15 @@ fun XxhUpdateLanesKernel(p: *U8, start: I64, end: I64, state: XxhLanes) -> XxhLa
 		var v2 = state.v2
 		var v3 = state.v3
 		var v4 = state.v4
+		let tmp: Array[U32, 4] = Array.Zero()
+		let tp = tmp.AsPtr() as *U8
 		var off = start
 		for off + 16 <= end {
-			v1 = XxhRound(v1, ReadU32LEPtr(p, off))
-			v2 = XxhRound(v2, ReadU32LEPtr(p, off + 4))
-			v3 = XxhRound(v3, ReadU32LEPtr(p, off + 8))
-			v4 = XxhRound(v4, ReadU32LEPtr(p, off + 12))
+			simd.U8x16.Load(p + off).Store(tp)
+			v1 = XxhRound(v1, tmp[0])
+			v2 = XxhRound(v2, tmp[1])
+			v3 = XxhRound(v3, tmp[2])
+			v4 = XxhRound(v4, tmp[3])
 			off += 16
 		}
 		XxhLanes{

@@ -1,0 +1,297 @@
+//! Pure-Lin LZ4 Block format compressor.
+//!
+//! Implements the official LZ4 Block format specification including:
+//! - Minimum match length of 4 bytes (`MIN_MATCH`)
+//! - Last-literals rule (last 5 bytes are always literals; last match starts at least 12 bytes before end)
+//! - Compact 16 KiB `I32` stack hash table with SIMD/64-bit match-length extension
+
+import core.bits as bits
+import core.mem as mem
+import core.simd as simd
+
+const LZ4_MIN_MATCH: I64 = 4
+const LZ4_LAST_LITERALS: I64 = 5
+const LZ4_MF_LIMIT: I64 = 12
+const LZ4_MIN_LENGTH: I64 = 13
+const LZ4_MAX_DISTANCE: I64 = 65535
+const LZ4_HASH_LOG: I64 = 12
+const LZ4_HASH_SIZE: I64 = 4096
+const LZ4_HASH_PRIME: U32 = 2654435761 as U32
+
+/// Returns the maximum possible compressed size in bytes for an LZ4 block of `inputSize` bytes.
+///
+/// Returns `0` if `inputSize <= 0`. Saturates at `I64.Max` if the bound would overflow.
+pub fun CompressBlockBound(inputSize: I64) -> I64 {
+	if inputSize <= 0 {
+		return 0
+	}
+	let extra = inputSize / 255 + 16
+	if inputSize > 9223372036854775807 - extra {
+		return 9223372036854775807
+	}
+	inputSize + extra
+}
+
+@NoGC
+@Inline
+fun Lz4Hash4(val: U32) -> I64 {
+	((val * LZ4_HASH_PRIME) >> ((32 - LZ4_HASH_LOG) as U32)) as I64
+}
+
+/// Emits the final literal run into a raw output buffer; returns `-1` if `dstCap` is exceeded.
+@NoGC
+fun EmitLastLiteralsKernel(src: *U8, anchor: I64, end: I64, dst: *U8, dstCap: I64, opIn: I64) -> I64 {
+	// SAFETY: caller pins src and dst; bounds checks keep all literal reads in anchor..end and writes in 0..dstCap.
+	unsafe {
+		let litLen = end - anchor
+		if litLen <= 0 {
+			return opIn
+		}
+		let extraBytes = if litLen >= 15 {
+			(litLen - 15) / 255 + 1
+		} else {
+			0
+		}
+		let need = 1 + extraBytes + litLen
+		if opIn > dstCap - need {
+			return -1
+		}
+		var op = opIn
+		if litLen >= 15 {
+			dst[op] = 0xF0 as U8
+			op += 1
+			var rem = litLen - 15
+			for rem >= 255 {
+				dst[op] = 255 as U8
+				op += 1
+				rem -= 255
+			}
+			dst[op] = rem as U8
+			op += 1
+		} else {
+			dst[op] = (litLen << 4) as U8
+			op += 1
+		}
+		mem.Copy(dst + op, src + anchor, litLen)
+		op + litLen
+	}
+}
+
+/// Zero-allocation `@NoGC` LZ4 block compression kernel over raw source/destination pointers.
+///
+/// `table` must point to `LZ4_HASH_SIZE` `I32` slots (`end - start <= 2147483647`).
+/// Returns the compressed byte count, or `-1` when the output would exceed `dstCap`.
+@NoGC
+fun CompressBlockKernel(srcBase: *U8, start: I64, end: I64, dst: *U8, dstCap: I64, table: *I32) -> I64 {
+	// SAFETY: caller pins srcBase (start..end), dst (0..dstCap), and hash table (LZ4_HASH_SIZE I32 entries); all offsets are bounds-checked.
+	unsafe {
+		let srcLen = end - start
+		let src = srcBase + start
+		mem.Set(table as *U8, 0xFF as U8, LZ4_HASH_SIZE * 4)
+		if srcLen < LZ4_MIN_LENGTH {
+			return EmitLastLiteralsKernel(src, 0, srcLen, dst, dstCap, 0)
+		}
+
+		let mfLimit = srcLen - LZ4_MF_LIMIT
+		let matchLimit = srcLen - LZ4_LAST_LITERALS
+		var ip: I64 = 0
+		var anchor: I64 = 0
+		var op: I64 = 0
+
+		table[Lz4Hash4(ReadU32LEPtr(src, 0))] = 0i32
+		ip = 1
+
+		var searchMatchNb: I64 = 64
+
+		for ip < mfLimit {
+			var refPos: I64 = -1
+			var step: I64 = 1
+
+			for ip < mfLimit {
+				let curVal = ReadU32LEPtr(src, ip)
+				let h = Lz4Hash4(curVal)
+				let cand = table[h] as I64
+				table[h] = ip as I32
+
+				if cand >= 0 && ip - cand <= LZ4_MAX_DISTANCE && ReadU32LEPtr(src, cand) == curVal {
+					refPos = cand
+					break
+				}
+
+				step = searchMatchNb >> 6
+				searchMatchNb += 1
+				ip += step
+			}
+
+			if refPos < 0 {
+				break
+			}
+
+			// Catch up backwards while both literal run and match can extend left.
+			for ip > anchor && refPos > 0 && src[ip - 1] == src[refPos - 1] {
+				ip -= 1
+				refPos -= 1
+			}
+
+			let litLen = ip - anchor
+			let offset = ip - refPos
+
+			var matchLen = LZ4_MIN_MATCH
+			var fast = true
+			for ip + matchLen + 16 <= matchLimit && fast {
+				let a = simd.U8x16.Load(src + refPos + matchLen)
+				let b = simd.U8x16.Load(src + ip + matchLen)
+				let eq = a.EqMask(b)
+				if eq == 0xFFFF as U32 {
+					matchLen += 16
+				} else {
+					matchLen += bits.TrailingZeros32(~eq & (0xFFFF as U32))
+					fast = false
+				}
+			}
+			for ip + matchLen + 8 <= matchLimit && fast {
+				let a = ReadU64UnalignedPtr(src + refPos + matchLen)
+				let b = ReadU64UnalignedPtr(src + ip + matchLen)
+				if a == b {
+					matchLen += 8
+				} else {
+					matchLen += bits.TrailingZeros64(a ^ b) >> 3
+					fast = false
+				}
+			}
+			for ip + matchLen < matchLimit && src[refPos + matchLen] == src[ip + matchLen] {
+				matchLen += 1
+			}
+
+			let mlCode = matchLen - LZ4_MIN_MATCH
+			let litExtra = if litLen >= 15 {
+				(litLen - 15) / 255 + 1
+			} else {
+				0
+			}
+			let mlExtra = if mlCode >= 15 {
+				(mlCode - 15) / 255 + 1
+			} else {
+				0
+			}
+			let need = 1 + litExtra + litLen + 2 + mlExtra
+			if op > dstCap - need {
+				return -1
+			}
+
+			let tokLit = if litLen >= 15 { 15 } else { litLen }
+			let tokMatch = if mlCode >= 15 { 15 } else { mlCode }
+			dst[op] = ((tokLit << 4) | tokMatch) as U8
+			op += 1
+
+			if litLen >= 15 {
+				var rem = litLen - 15
+				for rem >= 255 {
+					dst[op] = 255 as U8
+					op += 1
+					rem -= 255
+				}
+				dst[op] = rem as U8
+				op += 1
+			}
+
+			if litLen > 0 {
+				if litLen <= 8 && anchor + 8 <= srcLen && op + 8 <= dstCap {
+					WriteU64UnalignedPtr(dst + op, ReadU64UnalignedPtr(src + anchor))
+				} else if litLen <= 16 && anchor + 16 <= srcLen && op + 16 <= dstCap {
+					simd.U8x16.Load(src + anchor).Store(dst + op)
+				} else {
+					mem.Copy(dst + op, src + anchor, litLen)
+				}
+				op += litLen
+			}
+
+			dst[op] = (offset & 0xFF) as U8
+			dst[op + 1] = ((offset >> 8) & 0xFF) as U8
+			op += 2
+
+			if mlCode >= 15 {
+				var rem = mlCode - 15
+				for rem >= 255 {
+					dst[op] = 255 as U8
+					op += 1
+					rem -= 255
+				}
+				dst[op] = rem as U8
+				op += 1
+			}
+
+			ip += matchLen
+			anchor = ip
+			searchMatchNb = 64
+
+			if ip < mfLimit {
+				table[Lz4Hash4(ReadU32LEPtr(src, ip - 2))] = (ip - 2) as I32
+			}
+		}
+
+		EmitLastLiteralsKernel(src, anchor, srcLen, dst, dstCap, op)
+	}
+}
+
+/// Compresses the byte range `[start..end)` of a read-only slice into a raw LZ4 block.
+fun CompressBlockRangeSlice(src: Slice[U8], start: I64, end: I64) -> List[U8] {
+	let srcLen = end - start
+	if srcLen <= 0 {
+		return []
+	}
+	let bound = CompressBlockBound(srcLen)
+	var cap = if srcLen < 16384 { srcLen } else { 16384 }
+	if cap > bound {
+		cap = bound
+	}
+
+	var out = List[U8].WithCapacity(cap)
+	// SAFETY: WithCapacity(cap) reserves backing storage; CompressBlockKernel writes 0..result before SetLen(result).
+	unsafe out.SetLen(cap)
+	// SAFETY: POD hash table initialized inside CompressBlockKernel before lookup.
+	let table: Array[I32, LZ4_HASH_SIZE] = unsafe { mem.Uninit[Array[I32, 4096]]() }
+
+	fixed (src) {
+		// SAFETY: src is pinned by fixed and table lives on the stack for the duration of compression.
+		unsafe {
+			let sp = src.AsPtr()
+			let tp = table.AsPtr()
+			var result: I64 = -1
+			fixed (out) {
+				// SAFETY: out is pinned by fixed with capacity cap.
+				unsafe {
+					result = CompressBlockKernel(sp, start, end, out.AsPtr(), cap, tp)
+				}
+			}
+			if result < 0 && cap < bound {
+				cap = bound
+				out = List[U8].WithCapacity(cap)
+				// SAFETY: WithCapacity(bound) reserves backing storage before retry compression.
+				unsafe out.SetLen(cap)
+				fixed (out) {
+					// SAFETY: out is pinned by fixed with capacity cap.
+					unsafe {
+						result = CompressBlockKernel(sp, start, end, out.AsPtr(), cap, tp)
+					}
+				}
+			}
+			if result < 0 {
+				panic "lz4: internal compression bound exceeded"
+			}
+			// SAFETY: result is validated in 0..cap and every byte in 0..result was written by CompressBlockKernel.
+			unsafe out.SetLen(result)
+		}
+	}
+	out
+}
+
+/// Compresses `src` into a raw LZ4 block.
+pub fun CompressBlock(src: List[U8]) -> List[U8] {
+	CompressBlockRangeSlice(src.AsSlice(), 0, src.Len())
+}
+
+/// Compresses a read-only byte slice `src` into a raw LZ4 block.
+pub fun CompressBlockSlice(src: Slice[U8]) -> List[U8] {
+	CompressBlockRangeSlice(src, 0, src.Len())
+}

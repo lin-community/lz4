@@ -48,11 +48,71 @@ jobs:
         run: lin fmt --check .
 
       - name: Type check
-        run: lin check --deny-warnings .
+        run: lin check --deny-warnings --include-tests .
 
       - name: Run tests
         run: lin test --no-cache -v .
 
+      - name: Run tests (optimized)
+        if: runner.os == 'Linux'
+        run: lin test --no-cache --opt speed .
+
       - name: Race tests
         if: runner.os == 'Linux'
         run: lin test --no-cache --race -v .
+
+      - name: Pure-Lin boundary, SAFETY & non-test <=600L check
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          def strip_comments_and_strings(line):
+              out = []
+              i = 0
+              in_str = False
+              n = len(line)
+              while i < n:
+                  c = line[i]
+                  if in_str:
+                      if c == "\\" and i + 1 < n:
+                          i += 2
+                          continue
+                      if c == '"':
+                          in_str = False
+                      i += 1
+                  else:
+                      if c == "/" and i + 1 < n and line[i + 1] == "/":
+                          break
+                      if c == '"':
+                          in_str = True
+                          out.append(" ")
+                          i += 1
+                      else:
+                          out.append(c)
+                          i += 1
+              return "".join(out)
+
+          ffi_hits = []
+          missing = []
+          oversized = []
+          for p in sorted(pathlib.Path("src").rglob("*.lin")):
+              if p.name.endswith("_test.lin") or p.name.endswith("_bench_test.lin"):
+                  continue
+              lines = p.read_text(encoding="utf-8").splitlines()
+              if len(lines) > 600:
+                  oversized.append(f"{p.as_posix()}: {len(lines)} > 600")
+              codes = [strip_comments_and_strings(ln) for ln in lines]
+              for i, (raw, code) in enumerate(zip(lines, codes)):
+                  if re.search(r"std\.ffi|core\.ffi|@Extern|@Link", code):
+                      ffi_hits.append(f"{p.as_posix()}:{i + 1}: {raw.strip()}")
+                  if re.search(r"\bunsafe\b|@Unsafe\b", code):
+                      if "SAFETY:" not in "\n".join(lines[max(0, i - 3):i + 2]):
+                          missing.append(f"{p.as_posix()}:{i + 1}: {raw.strip()}")
+          if oversized or ffi_hits or missing:
+              for msg in oversized + ffi_hits + missing:
+                  print("ERROR:", msg)
+              sys.exit(1)
+          print("Pure-Lin boundary, SAFETY & non-test <=600L check passed.")
+          PY

@@ -1,0 +1,356 @@
+//! Pure-Lin LZ4 Block format single-pass decompressor and public block decode API.
+
+/// Single-pass `@NoGC` LZ4 block decoder with inline 16B/8B wild-copy fast loop and strict tail bounds.
+///
+/// Never reads past `src[start..end)` or writes past `dst[0..dstCap)`.
+/// Returns `DECODE_OK` on completion, `DECODE_NEED_GROW` if `dstCap` must grow (within `maxBlockOutput`),
+/// or a negative `DECODE_ERR_*` code on malformed input or bomb limit violation.
+@NoGC
+fun DecodeBlockSinglePassKernel(
+	src: *U8,
+	ipIn: I64,
+	end: I64,
+	dst: *U8,
+	baseOutLen: I64,
+	producedIn: I64,
+	dstCap: I64,
+	historyFloor: I64,
+	maxBlockOutput: I64,
+) -> DecodeProgress {
+	// SAFETY: caller pins src (0..end) and dst (0..dstCap); fast loop enforces 18-byte src and 48-byte dst margins.
+	unsafe {
+		var ip = ipIn
+		var produced = producedIn
+		let availCap = dstCap - baseOutLen
+		let effectiveDstCap = if maxBlockOutput > availCap {
+			dstCap
+		} else {
+			baseOutLen + maxBlockOutput
+		}
+		let fastSrcEnd = end - 18
+		let fastDstEnd = effectiveDstCap - 48
+
+		for ip < end {
+			if ip < fastSrcEnd && baseOutLen + produced < fastDstEnd {
+				let fr = DecodeFastInterior(src, ip, end, dst, baseOutLen + produced, effectiveDstCap, historyFloor)
+				ip = fr.ip
+				produced = fr.dstPos - baseOutLen
+				if fr.err < 0 {
+					return DecodeProgress{
+						status: fr.err
+						ip: ip
+						produced: produced
+						neededOut: 0
+					}
+				}
+			}
+
+			if ip >= end {
+				break
+			}
+
+			// Slow / boundary path: validates all lengths, handles >= 15 extension bytes, end-of-block, and growth.
+			let tokenIp = ip
+			let tokenProduced = produced
+			let remBudget = maxBlockOutput - produced
+			let token = src[ip] as I64
+			ip += 1
+
+			var litLen = (token >> 4) & 0x0F
+			if litLen == 15 {
+				if litLen > remBudget {
+					return DecodeProgress{
+						status: DECODE_ERR_TOO_LARGE
+						ip: tokenIp
+						produced: tokenProduced
+						neededOut: 0
+					}
+				}
+				for true {
+					if ip >= end {
+						return DecodeProgress{
+							status: DECODE_ERR_EOF
+							ip: tokenIp
+							produced: tokenProduced
+							neededOut: 0
+						}
+					}
+					let extra = src[ip] as I64
+					ip += 1
+					if extra > remBudget - litLen {
+						return DecodeProgress{
+							status: DECODE_ERR_TOO_LARGE
+							ip: tokenIp
+							produced: tokenProduced
+							neededOut: 0
+						}
+					}
+					litLen += extra
+					if extra != 255 {
+						break
+					}
+				}
+			}
+
+			if litLen > end - ip {
+				return DecodeProgress{
+					status: DECODE_ERR_EOF
+					ip: tokenIp
+					produced: tokenProduced
+					neededOut: 0
+				}
+			}
+			if litLen > remBudget {
+				return DecodeProgress{
+					status: DECODE_ERR_TOO_LARGE
+					ip: tokenIp
+					produced: tokenProduced
+					neededOut: 0
+				}
+			}
+
+			let litSrcIp = ip
+			let afterLitIp = ip + litLen
+
+			if afterLitIp == end {
+				if (token & 0x0F) != 0 {
+					return DecodeProgress{
+						status: DECODE_ERR_MALFORMED
+						ip: tokenIp
+						produced: tokenProduced
+						neededOut: 0
+					}
+				}
+				if litLen > availCap - produced {
+					return DecodeProgress{
+						status: DECODE_NEED_GROW
+						ip: tokenIp
+						produced: tokenProduced
+						neededOut: produced + litLen
+					}
+				}
+				if litLen > 0 {
+					CopyNonOverlapInline(dst + baseOutLen + produced, src + litSrcIp, litLen)
+					produced += litLen
+				}
+				ip = afterLitIp
+				break
+			}
+
+			ip = afterLitIp
+			if end - ip < 2 {
+				return DecodeProgress{
+					status: DECODE_ERR_EOF
+					ip: tokenIp
+					produced: tokenProduced
+					neededOut: 0
+				}
+			}
+			let offset = ReadU16LEPtr(src, ip)
+			ip += 2
+
+			let availHistory = baseOutLen + produced + litLen - historyFloor
+			if offset == 0 || offset > availHistory {
+				return DecodeProgress{
+					status: DECODE_ERR_INVALID_OFFSET
+					ip: tokenIp
+					produced: tokenProduced
+					neededOut: 0
+				}
+			}
+
+			let remAfterLit = remBudget - litLen
+			var matchLen = (token & 0x0F) + LZ4_MIN_MATCH
+			if matchLen > remAfterLit {
+				return DecodeProgress{
+					status: DECODE_ERR_TOO_LARGE
+					ip: tokenIp
+					produced: tokenProduced
+					neededOut: 0
+				}
+			}
+			if (token & 0x0F) == 15 {
+				for true {
+					if ip >= end {
+						return DecodeProgress{
+							status: DECODE_ERR_EOF
+							ip: tokenIp
+							produced: tokenProduced
+							neededOut: 0
+						}
+					}
+					let extra = src[ip] as I64
+					ip += 1
+					if extra > remAfterLit - matchLen {
+						return DecodeProgress{
+							status: DECODE_ERR_TOO_LARGE
+							ip: tokenIp
+							produced: tokenProduced
+							neededOut: 0
+						}
+					}
+					matchLen += extra
+					if extra != 255 {
+						break
+					}
+				}
+			}
+
+			let totalAdd = litLen + matchLen
+			if totalAdd > availCap - produced {
+				return DecodeProgress{
+					status: DECODE_NEED_GROW
+					ip: tokenIp
+					produced: tokenProduced
+					neededOut: produced + totalAdd
+				}
+			}
+
+			if litLen > 0 {
+				CopyNonOverlapInline(dst + baseOutLen + produced, src + litSrcIp, litLen)
+				produced += litLen
+			}
+			CopyMatchSafe(dst, baseOutLen + produced, offset, matchLen, dstCap)
+			produced += matchLen
+		}
+
+		DecodeProgress{
+			status: DECODE_OK
+			ip: ip
+			produced: produced
+			neededOut: 0
+		}
+	}
+}
+
+@Cold
+fun DecodeErrorFromCode(code: I64) -> Lz4Error {
+	if code == DECODE_ERR_TOO_LARGE {
+		return Lz4Error.New(.OutputTooLarge, "lz4: decompressed block exceeds maxOutputSize")
+	}
+	if code == DECODE_ERR_MALFORMED {
+		return Lz4Error.New(.MalformedBlock, "lz4: unexpected end of block before match offset")
+	}
+	if code == DECODE_ERR_INVALID_OFFSET {
+		return Lz4Error.New(.InvalidOffset, "lz4: invalid match offset")
+	}
+	Lz4Error.New(.UnexpectedEof, "lz4: truncated block")
+}
+
+/// Decompresses block bytes `[start..end)` from `src` into `out`, appending at `out.Len()`.
+fun DecompressBlockIntoSlices(
+	src: Slice[U8],
+	start: I64,
+	end: I64,
+	out: List[U8],
+	historyFloor: I64,
+	maxBlockOutput: I64,
+) -> Unit ! Lz4Error {
+	if maxBlockOutput < 0 {
+		return .Err(Lz4Error.New(.InvalidArgument, "lz4: negative maxOutputSize"))
+	}
+	if end <= start {
+		return .Ok(.())
+	}
+	let baseOutLen = out.Len()
+	let srcLen = end - start
+	// Reserve an initial estimate bounded by maxBlockOutput (prevents bomb pre-allocation).
+	var est = if srcLen > 9223372036854775807 / 2 - 64 {
+		maxBlockOutput
+	} else {
+		srcLen * 2 + 64
+	}
+	if est > maxBlockOutput {
+		est = maxBlockOutput
+	}
+	if est > 0 && out.Cap() - baseOutLen < est {
+		out.Reserve(est)
+	}
+
+	var ip = start
+	var produced: I64 = 0
+	for true {
+		let curCap = out.Cap()
+		var prog = DecodeProgress{
+			status: DECODE_OK
+			ip: ip
+			produced: produced
+			neededOut: 0
+		}
+		fixed (src, out) {
+			// SAFETY: src (0..end) and out (0..curCap) are pinned by fixed; kernel enforces strict bounds.
+			unsafe {
+				prog = DecodeBlockSinglePassKernel(
+					src.AsPtr(),
+					ip,
+					end,
+					out.AsPtr(),
+					baseOutLen,
+					produced,
+					curCap,
+					historyFloor,
+					maxBlockOutput,
+				)
+			}
+		}
+		if prog.status == DECODE_OK {
+			// SAFETY: kernel wrote every byte in baseOutLen..baseOutLen+prog.produced within curCap.
+			unsafe out.SetLen(baseOutLen + prog.produced)
+			return .Ok(.())
+		}
+		if prog.status < 0 {
+			return .Err(DecodeErrorFromCode(prog.status))
+		}
+		// DECODE_NEED_GROW: commit progress so far so Reserve preserves decoded bytes, then grow bounded by maxBlockOutput.
+		ip = prog.ip
+		produced = prog.produced
+		// SAFETY: baseOutLen + produced <= curCap and all bytes up to baseOutLen + produced are initialized.
+		unsafe out.SetLen(baseOutLen + produced)
+		var nextTarget = if curCap - baseOutLen > 0 {
+			let doubled = if curCap - baseOutLen > maxBlockOutput / 2 {
+				maxBlockOutput
+			} else {
+				(curCap - baseOutLen) * 2
+			}
+			if doubled > prog.neededOut {
+				doubled
+			} else {
+				prog.neededOut
+			}
+		} else {
+			prog.neededOut
+		}
+		if nextTarget > maxBlockOutput {
+			nextTarget = maxBlockOutput
+		}
+		let addCap = nextTarget - produced
+		if addCap > 0 {
+			out.Reserve(addCap)
+		}
+	}
+	.Ok(.())
+}
+
+/// Decompresses a raw LZ4 block slice `src` with an upper bound `maxOutputSize` on output bytes.
+///
+/// Fails closed before allocating unbounded output storage if the block is malformed or would exceed `maxOutputSize`.
+pub fun DecompressBlockSlice(src: Slice[U8], maxOutputSize: I64) -> List[U8] ! Lz4Error {
+	if maxOutputSize < 0 {
+		return .Err(Lz4Error.New(.InvalidArgument, "lz4: negative maxOutputSize"))
+	}
+	let srcLen = src.Len()
+	if srcLen == 0 {
+		return .Ok([])
+	}
+	let out: List[U8] = []
+	try DecompressBlockIntoSlices(src, 0, srcLen, out, 0, maxOutputSize)
+	.Ok(out)
+}
+
+/// Decompresses a raw LZ4 block `src` with an upper bound `maxOutputSize` on output bytes.
+///
+/// Returns `Lz4Error` on truncated input, invalid offsets, malformed sequences,
+/// or if the output would exceed `maxOutputSize`.
+pub fun DecompressBlock(src: List[U8], maxOutputSize: I64) -> List[U8] ! Lz4Error {
+	DecompressBlockSlice(src.AsSlice(), maxOutputSize)
+}
